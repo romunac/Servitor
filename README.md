@@ -8,7 +8,7 @@ Servitor is designed for teams that depend on on-premise and hybrid servers but 
 
 ## Product goals
 
-- **Low-overhead collection:** target under 1% average CPU and 50 MB resident memory, measured across supported host classes.
+- **Low-overhead collection:** target under 1% average CPU and 50 MB resident memory across supported host classes.
 - **Fast thermal warning:** target alert dispatch under five seconds after a qualifying sample when host connectivity and the delivery path are healthy.
 - **Actionable operations:** bring temperature, CPU, RAM, heartbeat, and incident response into one fleet view.
 - **SME-friendly deployment:** use a lightweight Linux agent with outbound telemetry and an understandable operational workflow.
@@ -72,6 +72,8 @@ Use the same token as `AGENT_TOKEN`. Replace `<host-uuid>` with a UUID. HTTP on 
 - [Agent entry point](agent/cmd/servitor-agent/main.go) and [Linux collectors](agent/internal/collect/collect_linux.go)
 - [API service](services/api/src/server.ts), [database migration](services/api/src/migrations/001_initial.sql), and [local environment template](services/api/.env.example)
 - [Local PostgreSQL and Redis services](deploy/compose.yaml)
+- [PostgreSQL backup, restore, and verification procedure](docs/postgres-backup-restore.md)
+- [Agent benchmark baseline and measurement procedure](docs/agent-benchmark-baseline.md)
 - The original [Ubuntu Server project PDF](Projeto%20Ubuntu%20Server.pdf) is retained as historical source material; the Servitor blueprint is the current product direction.
 
 ## Validation status
