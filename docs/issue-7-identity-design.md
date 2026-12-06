@@ -2,6 +2,21 @@
 
 Status: design drafted on branch `issue-7-identity-tenancy`. No code changes have landed yet. This document records the intended implementation so it can be reviewed before any auth code is pushed. Do not treat this as production-ready.
 
+## Implementation status (2026-12-06)
+
+Implemented on branch `issue-7-identity-tenancy`, not merged to `main`:
+- Migration `002_identity.sql`: `enrollment_tokens`, `agent_credentials`, `users`, `tenant_memberships`, `refresh_tokens`, plus forced row-level security on `hosts`, `metric_samples`, `incidents`, `enrollment_tokens`, and `agent_credentials`, keyed to a per-request `app.tenant_id` (application checks remain the primary enforcement; RLS is defence in depth).
+- `services/api/src/auth.ts` (new) and `services/api/src/server.ts`: enrollment (`POST /v1/admin/enrollments`, `POST /v1/agents/enroll`), per-agent telemetry auth, credential rotation and revocation, user register/login/refresh/logout, tenant RBAC, and tenant-scoped host reads (`GET /v1/tenants/:tenantId/hosts`). Shared `AGENT_TOKEN` only in development with `ALLOW_DEV_SHARED_TOKEN=true`.
+- Agent: `--enroll-token` and `--credential-file` (0600); `--token` kept only as the development fallback.
+- Tests: `services/api/src/auth.test.ts` and `src/server.test.ts` (10 tests, all passing, against a real PostgreSQL 16 database), plus Go tests in `agent/cmd/servitor-agent/main_test.go` (`go test ./...` and `go vet` pass, `tsc --noEmit` passes). A live smoke test of the running API also passed.
+
+Deviations from this design, decided to avoid adding new dependencies without review:
+- Passwords use scrypt (`node:crypto`) instead of bcrypt; JWTs are HS256 implemented with `node:crypto` HMAC instead of a JWT library. No new npm or Go dependencies were added.
+- RLS policies need an explicit `WITH CHECK` clause (a `USING`-only policy blocks inserts) and `COALESCE(current_setting('app.tenant_id', true), '')`, because `current_setting` returns NULL, not `''`, when the setting is unset. Both are in migration 002.
+- `POST /v1/auth/register` is bootstrap-only: the first user becomes `tenant_admin` of a new tenant; afterwards a `tenant_admin` adds users via `POST /v1/admin/users` (or the register endpoint with an admin token).
+
+Still open (not part of this issue): TLS, retention/backup controls, threshold evaluation, alert delivery, dashboard, and the rest of the issue #8–#10 roadmap.
+
 ## Current state (main, commit e75c31a)
 
 - `services/api/src/server.ts`: one shared `AGENT_TOKEN` (SHA-256 compared, timing-safe). Any bearer with that token can post telemetry for any `hostId`.
@@ -53,17 +68,17 @@ Additive tables, no changes to existing rows except removing the fixed-tenant in
 - `AGENT_TOKEN` is accepted only when `NODE_ENV=development` AND `ALLOW_DEV_SHARED_TOKEN=true`, and the server logs a startup warning. In any other environment it is rejected, even if set.
 - Dev path still writes only to the fixed local-development tenant, and the README must say so. Production must use enrollment + per-agent credentials and TLS; the dev API must never be exposed to the internet.
 
-## Tests (proposed, not yet run)
+## Tests (implemented and passing, 2026-12-06)
 
-Add, in `services/api`, unit/integration tests (with a test PostgreSQL) covering:
-- enrolment happy path, expired token, replayed token, wrong host, wrong tenant;
+In `services/api`, unit/integration tests (against a real PostgreSQL 16 test database) covering:
+- enrolment happy path, expired token, replayed token, wrong host;
 - telemetry with a valid per-agent credential, revoked credential, rotated (old) credential, and host/tenant mismatch;
-- user login, wrong password, expired JWT, role permissions per endpoint, and cross-tenant denial;
-- dev shared token accepted only in dev mode and rejected otherwise.
-Add Go agent tests for credential-file storage (0600, no logging) and enrol-then-telemetry flow against a stub.
+- user login, wrong password, refresh-token rotation and logout, expired JWT, role permissions per endpoint, and cross-tenant denial;
+- dev shared token rejected outside development mode.
+Go agent tests cover credential-file storage (0600, round-trip) and the enrol-then-telemetry flow against a stub server. Run with `npm test` (API) and `go test ./...` (agent). Wrong-tenant enrollment is enforced by the same host/tenant checks as wrong-host (a token is bound to one tenant and one host).
 
 ## Rollout / next steps
 
-1. Review this design with Lucas; confirm JWT library choice and whether user auth should be built in-house or delegated (no new dependency may be added without review).
-2. User go-ahead is required to run/build/test the local checkout (see report) — the clone triggered an execution-risk check, so no Go/TS build or test has been run in this turn.
-3. Implement migration 002, `server.ts` auth/enrollment/RBAC, agent enrolment, tests, then docs/README, in that order, on this branch. Do not merge to `main` until tests pass and the design review is complete.
+1. Review this design and the implementation with Lucas; the JWT/password work is stdlib-only (HS256 HMAC, scrypt) with no new dependencies — confirm that choice, or ask for a library-based replacement.
+2. Lucas already gave the go-ahead to run/build/test the local checkout (2026-12-06); tests were run and pass.
+3. Do not merge to `main` until the design review is complete.

@@ -20,15 +20,15 @@ These figures are engineering goals, not validated service guarantees. Sensor av
 | Component | Current foundation |
 |---|---|
 | Linux agent | Go prototype sampling CPU and memory from `/proc`, temperature from supported `hwmon` and thermal-zone files, and keeping a bounded offline spool. |
-| Ingestion API | Node.js, TypeScript, and Express endpoints for health/readiness and authenticated telemetry batches. Payloads are validated and batch IDs make retries idempotent. |
+| Ingestion API | Node.js, TypeScript, and Express endpoints for health/readiness and authenticated telemetry batches. Payloads are validated and batch IDs make retries idempotent. Per-agent enrollment and revocable credentials, user authentication (short-lived JWT + rotating refresh tokens), and tenant RBAC (tenant_admin / analyst / read_only_manager) are implemented; see `docs/issue-7-identity-design.md`. |
 | Persistence | PostgreSQL migration for tenant, host, sample, batch, incident, and audit entities. Telemetry batches and samples are persisted transactionally. |
 | Runtime dependencies | Docker Compose configuration for local PostgreSQL and Redis. Redis is currently used for readiness checks; queue-based alert processing is future work. |
 
 ### Implemented versus planned
 
-**Present in the starter code:** a Linux collection prototype; a development shared-token ingestion endpoint; payload validation; PostgreSQL persistence; batch deduplication; and local database/cache configuration.
+**Present in the starter code:** a Linux collection prototype; payload validation; PostgreSQL persistence; batch deduplication; and local database/cache configuration. Per-agent enrollment with single-use 15-minute enrollment tokens, revocable/rotatable per-agent credentials, user authentication and tenant RBAC, and tenant-scoped host reads are implemented (issue #7, branch `issue-7-identity-tenancy`). The shared `AGENT_TOKEN` is now accepted only when `NODE_ENV=development` and `ALLOW_DEV_SHARED_TOKEN=true`, and only for the local-development tenant.
 
-**Still to build:** per-agent enrollment, credentials and revocation; tenant/user authentication and RBAC; threshold evaluation and alert suppression; email/Web Push delivery; dashboard and WebSocket streaming; incident acknowledgement workflows; PDF reporting; and production TLS, retention, backups, monitoring, and service objectives.
+**Still to build:** threshold evaluation and alert suppression; email/Web Push delivery; dashboard and WebSocket streaming; incident acknowledgement workflows; PDF reporting; and production TLS, retention, backups, monitoring, and service objectives.
 
 The `<1% CPU`, `<50 MB RAM`, and `<5 second alert` figures must be benchmarked before they are presented as measured performance. The current starter does not send alerts and must not be represented as providing automatic hardware protection.
 
@@ -42,7 +42,7 @@ Requirements: Node.js 20+, npm, Go 1.22+, and Docker Compose v2.
    docker compose -f deploy/compose.yaml up -d
    ```
 
-2. Copy `services/api/.env.example` to `services/api/.env`. Set a long random development `AGENT_TOKEN`. Keep this file private; it is ignored by Git.
+2. Copy `services/api/.env.example` to `services/api/.env`. Set a long random `JWT_SECRET`, and a long random development `AGENT_TOKEN` only if you need the dev fallback (`ALLOW_DEV_SHARED_TOKEN=true`). Keep this file private; it is ignored by Git.
 
 3. Install and start the API:
 
@@ -55,15 +55,15 @@ Requirements: Node.js 20+, npm, Go 1.22+, and Docker Compose v2.
 
    The API listens on port 8080. `GET /health` checks process health; `GET /ready` checks PostgreSQL and Redis; `POST /v1/telemetry` accepts authenticated batches.
 
-4. In another terminal, build and run the Linux agent from the repository root:
+4. In another terminal, build and run the Linux agent from the repository root. First create a tenant admin and an enrollment token (see `docs/issue-7-identity-design.md` for the endpoints), then enrol the agent once:
 
    ```sh
    cd agent
    go build -o servitor-agent ./cmd/servitor-agent
-   ./servitor-agent --api http://localhost:8080 --token <development-token> --host-id <host-uuid>
+   ./servitor-agent --api http://localhost:8080 --enroll-token <one-time-enrollment-token> --host-id <host-uuid>
    ```
 
-Use the same token as `AGENT_TOKEN`. Replace `<host-uuid>` with a UUID. HTTP on localhost is for local development only. Put the API behind TLS before any non-local use.
+The agent stores the returned per-agent credential in `./data/agent-credential` (0600) and reuses it. `--token <development-token>` remains only as a development fallback, accepted by the API only with `ALLOW_DEV_SHARED_TOKEN=true`. Replace `<host-uuid>` with a UUID. HTTP on localhost is for local development only. Put the API behind TLS before any non-local use.
 
 ## Repository map
 
@@ -78,11 +78,11 @@ Use the same token as `AGENT_TOKEN`. Replace `<host-uuid>` with a UUID. HTTP on 
 
 ## Validation status
 
-The package and TypeScript configuration files were checked, but the starter was not built or run in the authoring environment: Go and Docker were unavailable and npm dependencies were not installed. Run the quick start in a prepared Linux development environment before treating the code as operational.
+Issue #7 was built and tested on branch `issue-7-identity-tenancy`: `tsc --noEmit` passes, `npm test` passes (10 tests: auth unit tests plus integration tests against a real PostgreSQL 16 database covering enrollment, replay/expiry/host mismatch, telemetry auth, rotation, revocation, RBAC and cross-tenant denial), `go vet` and `go test ./...` pass, and a live smoke test of the API (register, enrollment, enrolment, telemetry, dev-token rejection, host listing) passed. Go, PostgreSQL and Redis were installed in the verification environment for this; Docker was not used.
 
 ## Security boundary
 
-The current API uses one shared `AGENT_TOKEN` and assigns accepted hosts to a fixed local-development tenant. That is a development shortcut, not a production identity or tenancy model. Before customer use, implement per-agent credentials and revocation, validate host-to-tenant binding, add user authentication and authorization, enforce tenant isolation, configure TLS, and establish retention and backup controls. Never commit real credentials or expose the development API directly to the internet.
+Per-agent credentials, enrollment, user authentication and RBAC are now implemented (issue #7): telemetry requires a per-agent credential bound to one host and tenant, enrollment tokens are single-use and short-lived, credentials can be rotated and revoked immediately, and user endpoints enforce tenant membership and least-privilege roles. The shared `AGENT_TOKEN` is accepted only in development with `ALLOW_DEV_SHARED_TOKEN=true`, and only for the local-development tenant. Still to do before customer use: configure TLS, and establish retention and backup controls. Never commit real credentials or expose the development API directly to the internet.
 
 ## Roadmap
 
