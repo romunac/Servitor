@@ -1,6 +1,6 @@
-# Issue #7 — Identity and tenancy design (draft, design only)
+# Issue #7 — Identity and tenancy design
 
-Status: design drafted on branch `issue-7-identity-tenancy`. No code changes have landed yet. This document records the intended implementation so it can be reviewed before any auth code is pushed. Do not treat this as production-ready.
+Status: implemented on branch `issue-7-identity-tenancy` (2026-12-06), not merged to `main`. See "Implementation status" below. Do not treat this as production-ready — TLS and retention/backup controls remain open.
 
 ## Implementation status (2026-12-06)
 
