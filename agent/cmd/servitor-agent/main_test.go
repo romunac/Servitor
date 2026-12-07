@@ -1,0 +1,127 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestCredentialFileRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent-credential")
+
+	if err := saveCredential(path, "secret-credential"); err != nil {
+		t.Fatalf("saveCredential: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("credential file permissions = %o, want 0600", info.Mode().Perm())
+	}
+	got, err := loadCredential(path)
+	if err != nil {
+		t.Fatalf("loadCredential: %v", err)
+	}
+	if got != "secret-credential" {
+		t.Fatalf("loaded credential = %q, want %q", got, "secret-credential")
+	}
+	if _, err := loadCredential(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("loadCredential of a missing file should fail")
+	}
+}
+
+func TestEnrollThenTelemetryAgainstStub(t *testing.T) {
+	var sawEnrollToken, sawAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/agents/enroll":
+			// The enrollment token is in the body, not a header; the stub
+			// only needs to prove the flow, so it returns a credential.
+			sawEnrollToken = r.Header.Get("Content-Type")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"credential":"per-agent-credential","hostId":"host-1","tenantId":"tenant-1"}`))
+		case "/v1/telemetry":
+			sawAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	credential, err := enroll(server.URL, "one-time-enrollment-token", "host-1", client)
+	if err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	if credential != "per-agent-credential" {
+		t.Fatalf("credential = %q, want %q", credential, "per-agent-credential")
+	}
+	if sawEnrollToken != "application/json" {
+		t.Fatalf("enroll request content-type = %q", sawEnrollToken)
+	}
+	if err := send(server.URL, credential, []byte(`{}`), client); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if sawAuth != "Bearer per-agent-credential" {
+		t.Fatalf("telemetry Authorization = %q, want Bearer per-agent-credential", sawAuth)
+	}
+}
+
+func TestResolveCredentialPriority(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"credential":"enrolled-credential"}`))
+	}))
+	defer server.Close()
+	client := &http.Client{Timeout: 2 * time.Second}
+
+	// Enrollment wins and the credential is stored in the file.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cred")
+	got, err := resolveCredential(server.URL, "enroll-token", path, "dev-token", "host-1", client)
+	if err != nil {
+		t.Fatalf("resolveCredential (enroll): %v", err)
+	}
+	if got != "enrolled-credential" {
+		t.Fatalf("credential = %q", got)
+	}
+	if stored, err := loadCredential(path); err != nil || stored != "enrolled-credential" {
+		t.Fatalf("stored credential = %q, err = %v", stored, err)
+	}
+
+	// Without an enrollment token, the stored credential file wins.
+	got, err = resolveCredential(server.URL, "", path, "dev-token", "host-1", client)
+	if err != nil || got != "enrolled-credential" {
+		t.Fatalf("credential from file = %q, err = %v", got, err)
+	}
+
+	// Without a file, the --token fallback is used.
+	got, err = resolveCredential(server.URL, "", filepath.Join(dir, "missing"), "dev-token", "host-1", client)
+	if err != nil || got != "dev-token" {
+		t.Fatalf("credential fallback = %q, err = %v", got, err)
+	}
+
+	// With nothing at all, resolution fails.
+	if _, err := resolveCredential(server.URL, "", filepath.Join(dir, "missing"), "", "host-1", client); err == nil {
+		t.Fatal("resolveCredential with no credential source should fail")
+	}
+}
+
+func TestEnrollRejectsNonCreated(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	client := &http.Client{Timeout: 2 * time.Second}
+	if _, err := enroll(server.URL, "bad-token", "host-1", client); err == nil {
+		t.Fatal("enroll with a 401 response should fail")
+	}
+}
