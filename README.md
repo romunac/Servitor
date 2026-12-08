@@ -26,9 +26,9 @@ These figures are engineering goals, not validated service guarantees. Sensor av
 
 ### Implemented versus planned
 
-**Present in the starter code:** a Linux collection prototype; payload validation; PostgreSQL persistence; batch deduplication; and local database/cache configuration. Per-agent enrollment with single-use 15-minute enrollment tokens, revocable/rotatable per-agent credentials, user authentication and tenant RBAC, and tenant-scoped host reads are implemented (issue #7, branch `issue-7-identity-tenancy`). The shared `AGENT_TOKEN` is now accepted only when `NODE_ENV=development` and `ALLOW_DEV_SHARED_TOKEN=true`, and only for the local-development tenant.
+**Present in the starter code:** a Linux collection prototype; payload validation; PostgreSQL persistence; batch deduplication; and local database/cache configuration. Per-agent enrollment with single-use 15-minute enrollment tokens, revocable/rotatable per-agent credentials, user authentication and tenant RBAC, and tenant-scoped host reads are implemented (issue #7, merged as PR #11). Tenant-scoped fleet and host views with health states (healthy / stale / offline / sensor missing), versioned warning/critical alert policies with sustained-duration, hysteresis and recovery, asynchronous rule evaluation with incident deduplication, the incident workflow (acknowledge, assign, notes, severity, resolve), append-only audit history, notification intents with recorded delivery attempts, an SSE live fleet stream, and a CSV fleet export are implemented (issue #8, branch `issue-8-dashboard`). Alerts are an operational aid, not guaranteed hardware protection; email/Web Push delivery is not implemented yet — notification intents are recorded with attempts marked `skipped`. The shared `AGENT_TOKEN` is now accepted only when `NODE_ENV=development` and `ALLOW_DEV_SHARED_TOKEN=true`, and only for the local-development tenant.
 
-**Still to build:** threshold evaluation and alert suppression; email/Web Push delivery; dashboard and WebSocket streaming; incident acknowledgement workflows; PDF reporting; and production TLS, retention, backups, monitoring, and service objectives.
+**Still to build:** email/Web Push delivery; dashboard UI and WebSocket streaming (the API for fleet views, SSE live stream, and CSV export is implemented in issue #8); PDF reporting; and production TLS, retention, backups, monitoring, and service objectives.
 
 The `<1% CPU`, `<50 MB RAM`, and `<5 second alert` figures must be benchmarked before they are presented as measured performance. The current starter does not send alerts and must not be represented as providing automatic hardware protection.
 
@@ -79,6 +79,8 @@ The agent stores the returned per-agent credential in `./data/agent-credential` 
 ## Validation status
 
 Issue #7 was built and tested on branch `issue-7-identity-tenancy`: `tsc --noEmit` passes, `npm test` passes (10 tests: auth unit tests plus integration tests against a real PostgreSQL 16 database covering enrollment, replay/expiry/host mismatch, telemetry auth, rotation, revocation, RBAC and cross-tenant denial), `go vet` and `go test ./...` pass, and a live smoke test of the API (register, enrollment, enrolment, telemetry, dev-token rejection, host listing) passed. Go, PostgreSQL and Redis were installed in the verification environment for this; Docker was not used.
+
+Issue #8 was built and tested on branch `issue-8-dashboard` (base: main `c1ed9f81`, PR #11 merged): `tsc --noEmit` passes, `npm test` passes (18 tests: the 10 from issue #7 plus 8 dashboard tests against a real PostgreSQL 16 database covering fleet/health states, policy validation and versioning, evaluation open/dedup/escalate/de-escalate/recover with hysteresis, sustained-duration gating, notification intent dedup, the incident workflow, audit append-only enforcement, CSV export, and SSE auth), `go vet`, `go test ./...` and `go build` pass, and a live smoke test of the API (register, policy create, telemetry 202 with auto-evaluation opening an incident, fleet view, incident acknowledge/resolve) passed.
 
 ## Security boundary
 
