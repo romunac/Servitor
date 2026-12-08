@@ -1,0 +1,487 @@
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+import { randomUUID } from 'node:crypto';
+import { createApp } from './server.js';
+import { hashPassword } from './auth.js';
+
+// Integration tests for issue #8 against a real PostgreSQL 16 database.
+// Requires DATABASE_URL to point at an empty test database (servitor_test).
+// The server under test runs on an ephemeral port; Redis is never connected.
+
+const DATABASE_URL =
+  process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
+const JWT_SECRET = 'test-jwt-secret-for-issue-8';
+
+const pool = new pg.Pool({ connectionString: DATABASE_URL, max: 5 });
+let baseUrl = '';
+let server: ReturnType<ReturnType<typeof createApp>['listen']>;
+
+async function applyMigrations(): Promise<void> {
+  for (const name of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql']) {
+    const path = fileURLToPath(new URL(`./migrations/${name}`, import.meta.url));
+    await pool.query(await readFile(path, 'utf8'));
+  }
+}
+
+async function resetDb(): Promise<void> {
+  await pool.query(
+    'TRUNCATE notification_attempts, notification_intents, incident_notes, incident_events, alert_policy_versions, alert_policies, refresh_tokens, tenant_memberships, users, agent_credentials, enrollment_tokens, audit_events, metric_samples, metric_batches, incidents, hosts, tenants RESTART IDENTITY CASCADE'
+  );
+}
+
+interface ReqOut {
+  status: number;
+  json: Record<string, unknown>;
+  text: string;
+}
+
+async function req(
+  method: string,
+  path: string,
+  body?: unknown,
+  token?: string
+): Promise<ReqOut> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    json = {};
+  }
+  return { status: res.status, json, text };
+}
+
+async function makeTenant(role: 'analyst' | 'read_only_manager' = 'analyst'): Promise<{
+  tenantId: string;
+  adminToken: string;
+  adminId: string;
+  userToken: string;
+  userId: string;
+}> {
+  // Tenants are created directly: /v1/auth/register bootstraps only the
+  // first user and then closes, so it cannot create a second tenant.
+  const tenantId = randomUUID();
+  await pool.query('INSERT INTO tenants (id, name) VALUES ($1, $2)', [tenantId, 'Acme']);
+  const adminEmail = `admin-${randomUUID()}@example.com`;
+  const adminId = randomUUID();
+  await pool.query('INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)', [
+    adminId,
+    adminEmail,
+    hashPassword('password-one')
+  ]);
+  await pool.query(
+    'INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)',
+    [tenantId, adminId, 'tenant_admin']
+  );
+  const adminLogin = await req('POST', '/v1/auth/login', { email: adminEmail, password: 'password-one' });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.json.accessToken as string;
+
+  const userEmail = `user-${randomUUID()}@example.com`;
+  const userId = randomUUID();
+  await pool.query('INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)', [
+    userId,
+    userEmail,
+    hashPassword('password-two')
+  ]);
+  await pool.query(
+    'INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)',
+    [tenantId, userId, role]
+  );
+  const userLogin = await req('POST', '/v1/auth/login', { email: userEmail, password: 'password-two' });
+  assert.equal(userLogin.status, 200);
+  return { tenantId, adminToken, adminId, userToken: userLogin.json.accessToken as string, userId };
+}
+
+/** Insert a host row directly (enrollment is covered by server.test.ts). */
+async function insertHost(tenantId: string, lastSeenAgoMs: number, agentVersion = '0.1.0'): Promise<string> {
+  const hostId = randomUUID();
+  await pool.query(
+    `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at)
+     VALUES ($1, $2, $3, now() - ($4 || ' milliseconds')::interval)`,
+    [hostId, tenantId, agentVersion, String(lastSeenAgoMs)]
+  );
+  return hostId;
+}
+
+/** Insert one sample directly, with a controlled observed time. */
+async function insertSample(
+  tenantId: string,
+  hostId: string,
+  name: string,
+  value: number,
+  observedAgoMs: number
+): Promise<void> {
+  const batchId = randomUUID();
+  await pool.query(
+    `INSERT INTO metric_batches (batch_id, host_id, sequence) VALUES ($1, $2, 1)
+     ON CONFLICT (batch_id) DO NOTHING`,
+    [batchId, hostId]
+  );
+  await pool.query(
+    `INSERT INTO metric_samples (tenant_id, host_id, batch_id, name, value, unit, observed_at)
+     VALUES ($1, $2, $3, $4, $5, $6, now() - ($7 || ' milliseconds')::interval)`,
+    [tenantId, hostId, batchId, name, value, name === 'temperature_c' ? 'celsius' : 'percent', String(observedAgoMs)]
+  );
+}
+
+async function makePolicy(
+  tenantId: string,
+  token: string,
+  overrides: Record<string, unknown> = {}
+): Promise<string> {
+  const created = await req('POST', `/v1/tenants/${tenantId}/policies`, {
+    name: 'Hot CPU',
+    metric: 'temperature_c',
+    warningThreshold: 70,
+    criticalThreshold: 80,
+    sustainedSeconds: 0,
+    hysteresis: 5,
+    enabled: true,
+    ...overrides
+  }, token);
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  return (created.json.policy as { id: string }).id;
+}
+
+async function listIncidents(tenantId: string, token: string): Promise<Record<string, unknown>[]> {
+  const res = await req('GET', `/v1/tenants/${tenantId}/incidents`, undefined, token);
+  assert.equal(res.status, 200);
+  return res.json.incidents as Record<string, unknown>[];
+}
+
+before(async () => {
+  process.env.NODE_ENV = 'test';
+  await applyMigrations();
+  const app = createApp(pool, { jwtSecret: JWT_SECRET });
+  await new Promise<void>((resolve) => {
+    server = app.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  baseUrl = `http://127.0.0.1:${port}`;
+});
+
+after(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await pool.end();
+});
+
+test('fleet view distinguishes healthy, stale, offline, and sensor-missing hosts', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const healthy = await insertHost(tenantId, 60_000);
+  await insertSample(tenantId, healthy, 'temperature_c', 55, 30_000);
+  await insertSample(tenantId, healthy, 'cpu_percent', 20, 30_000);
+  const stale = await insertHost(tenantId, 60_000);
+  await insertSample(tenantId, stale, 'temperature_c', 55, 10 * 60_000);
+  const offline = await insertHost(tenantId, 40 * 60_000);
+  await insertSample(tenantId, offline, 'temperature_c', 55, 40 * 60_000);
+  const noSensor = await insertHost(tenantId, 60_000);
+  await insertSample(tenantId, noSensor, 'cpu_percent', 20, 30_000);
+
+  const fleet = await req('GET', `/v1/tenants/${tenantId}/fleet`, undefined, adminToken);
+  assert.equal(fleet.status, 200);
+  const hosts = fleet.json.hosts as Record<string, unknown>[];
+  const byId = new Map(hosts.map((h) => [h.id as string, h]));
+  assert.equal(byId.get(healthy)?.health, 'healthy');
+  assert.equal(byId.get(stale)?.health, 'stale');
+  assert.equal(byId.get(offline)?.health, 'offline');
+  assert.equal(byId.get(noSensor)?.health, 'sensor_missing');
+  const healthyHost = byId.get(healthy) as { sensors: Record<string, boolean>; latest: Record<string, { value: number }> };
+  assert.equal(healthyHost.sensors.temperature_c, true);
+  assert.equal(healthyHost.latest.temperature_c.value, 55);
+  const counts = fleet.json.counts as Record<string, number>;
+  assert.equal(counts.total, 4);
+  assert.equal(counts.healthy, 1);
+  assert.equal(counts.stale, 1);
+  assert.equal(counts.offline, 1);
+  assert.equal(counts.sensor_missing, 1);
+
+  // Host detail with metric history.
+  const detail = await req('GET', `/v1/tenants/${tenantId}/hosts/${healthy}?metric=temperature_c&limit=5`, undefined, adminToken);
+  assert.equal(detail.status, 200);
+  const history = detail.json.history as Record<string, unknown>[];
+  assert.equal(history.length, 1);
+  assert.equal(history[0].value, 55);
+  const missing = await req('GET', `/v1/tenants/${tenantId}/hosts/${randomUUID()}`, undefined, adminToken);
+  assert.equal(missing.status, 404);
+});
+
+test('policy validation, versioning, and role/tenant enforcement', async () => {
+  await resetDb();
+  const { tenantId, adminToken, userToken } = await makeTenant();
+  const other = await makeTenant();
+
+  const badOrder = await req('POST', `/v1/tenants/${tenantId}/policies`, {
+    name: 'Bad', metric: 'temperature_c', warningThreshold: 80, criticalThreshold: 70
+  }, adminToken);
+  assert.equal(badOrder.status, 400);
+  assert.equal(badOrder.json.error, 'invalid_policy');
+
+  const badHysteresis = await req('POST', `/v1/tenants/${tenantId}/policies`, {
+    name: 'Bad', metric: 'temperature_c', warningThreshold: 70, criticalThreshold: 80, hysteresis: 10
+  }, adminToken);
+  assert.equal(badHysteresis.status, 400);
+
+  // read_only_manager cannot create policies.
+  const ro = await makeTenant('read_only_manager');
+  const denied = await req('POST', `/v1/tenants/${ro.tenantId}/policies`, {
+    name: 'X', metric: 'temperature_c', warningThreshold: 70, criticalThreshold: 80
+  }, ro.userToken);
+  assert.equal(denied.status, 403);
+
+  // Cross-tenant creation is forbidden.
+  const cross = await req('POST', `/v1/tenants/${tenantId}/policies`, {
+    name: 'X', metric: 'temperature_c', warningThreshold: 70, criticalThreshold: 80
+  }, other.adminToken);
+  assert.equal(cross.status, 403);
+
+  const policyId = await makePolicy(tenantId, adminToken);
+  const patched = await req('PATCH', `/v1/tenants/${tenantId}/policies/${policyId}`, {
+    warningThreshold: 65
+  }, adminToken);
+  assert.equal(patched.status, 200);
+  assert.equal((patched.json.policy as { version: number }).version, 2);
+  const versions = await pool.query('SELECT version FROM alert_policy_versions WHERE policy_id = $1 ORDER BY version', [policyId]);
+  assert.deepEqual(versions.rows.map((r) => r.version), [1, 2]);
+
+  // Analysts may read policies but not change them.
+  const analystPatch = await req('PATCH', `/v1/tenants/${tenantId}/policies/${policyId}`, { warningThreshold: 60 }, userToken);
+  assert.equal(analystPatch.status, 403);
+  const listed = await req('GET', `/v1/tenants/${tenantId}/policies`, undefined, userToken);
+  assert.equal(listed.status, 200);
+  assert.equal((listed.json.policies as unknown[]).length, 1);
+});
+
+test('evaluation opens, dedups, escalates, de-escalates, and recovers with hysteresis', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const hostId = await insertHost(tenantId, 60_000);
+  await makePolicy(tenantId, adminToken, { warningThreshold: 70, criticalThreshold: 80, hysteresis: 5, sustainedSeconds: 0 });
+
+  // Warning breach opens one incident.
+  await insertSample(tenantId, hostId, 'temperature_c', 75, 10_000);
+  let evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.status, 200);
+  assert.equal(evaluated.json.incidentsOpened, 1);
+  let incidents = await listIncidents(tenantId, adminToken);
+  assert.equal(incidents.length, 1);
+  assert.equal(incidents[0].severity, 'warning');
+  assert.equal(incidents[0].status, 'open');
+
+  // Re-evaluation with the same breach does not duplicate.
+  evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsOpened, 0);
+  incidents = await listIncidents(tenantId, adminToken);
+  assert.equal(incidents.length, 1);
+
+  // Rise to critical escalates the same incident.
+  await insertSample(tenantId, hostId, 'temperature_c', 85, 5_000);
+  evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsEscalated, 1);
+  incidents = await listIncidents(tenantId, adminToken);
+  assert.equal(incidents.length, 1);
+  assert.equal(incidents[0].severity, 'critical');
+
+  // Fall back to warning de-escalates instead of resolving.
+  await insertSample(tenantId, hostId, 'temperature_c', 75, 5_000);
+  evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  incidents = await listIncidents(tenantId, adminToken);
+  assert.equal(incidents.length, 1);
+  assert.equal(incidents[0].severity, 'warning');
+  assert.equal(incidents[0].status, 'open');
+
+  // Inside the hysteresis band (65..70) the incident stays open.
+  await insertSample(tenantId, hostId, 'temperature_c', 68, 5_000);
+  evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsRecovered, 0);
+  incidents = await listIncidents(tenantId, adminToken);
+  assert.equal(incidents[0].status, 'open');
+
+  // Below warning minus hysteresis (65) it recovers.
+  await insertSample(tenantId, hostId, 'temperature_c', 60, 5_000);
+  evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsRecovered, 1);
+  incidents = await listIncidents(tenantId, adminToken);
+  assert.equal(incidents[0].status, 'resolved');
+  assert.ok(incidents[0].resolvedAt);
+
+  // A new breach after resolution opens a new incident.
+  await insertSample(tenantId, hostId, 'temperature_c', 85, 5_000);
+  evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsOpened, 1);
+  incidents = await listIncidents(tenantId, adminToken);
+  assert.equal(incidents.length, 2);
+});
+
+test('sustained-duration conditions gate incident opening', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const hostId = await insertHost(tenantId, 60_000);
+  await makePolicy(tenantId, adminToken, { warningThreshold: 70, criticalThreshold: 80, sustainedSeconds: 60 });
+
+  // Only 10 s of breaching history: no incident yet.
+  await insertSample(tenantId, hostId, 'temperature_c', 75, 10_000);
+  await insertSample(tenantId, hostId, 'temperature_c', 75, 5_000);
+  let evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsOpened, 0);
+
+  // Breach history now spans 60 s: incident opens.
+  await insertSample(tenantId, hostId, 'temperature_c', 75, 70_000);
+  evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsOpened, 1);
+});
+
+test('notification intents are deduped and attempts recorded', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const hostId = await insertHost(tenantId, 60_000);
+  await makePolicy(tenantId, adminToken, { sustainedSeconds: 0 });
+  await insertSample(tenantId, hostId, 'temperature_c', 85, 5_000);
+  await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  const incidents = await listIncidents(tenantId, adminToken);
+  const incidentId = incidents[0].id as string;
+  const intents = await pool.query(
+    'SELECT channel, status FROM notification_intents WHERE incident_id = $1 ORDER BY channel',
+    [incidentId]
+  );
+  assert.deepEqual(intents.rows.map((r) => r.channel), ['email', 'webpush']);
+  assert.ok(intents.rows.every((r) => r.status === 'pending'));
+  const attempts = await pool.query(
+    `SELECT outcome, detail FROM notification_attempts
+     WHERE intent_id IN (SELECT id FROM notification_intents WHERE incident_id = $1)`,
+    [incidentId]
+  );
+  assert.equal(attempts.rows.length, 2);
+  assert.ok(attempts.rows.every((r) => r.outcome === 'skipped'));
+  assert.ok(attempts.rows.every((r) => r.detail === 'no delivery channel configured'));
+
+  // Re-evaluation creates no duplicate intents.
+  await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  const again = await pool.query('SELECT count(*)::int AS n FROM notification_intents WHERE incident_id = $1', [incidentId]);
+  assert.equal(again.rows[0].n, 2);
+});
+
+test('incident workflow: acknowledge, assign, notes, severity, resolve', async () => {
+  await resetDb();
+  const { tenantId, adminToken, userToken, userId } = await makeTenant();
+  const ro = await makeTenant('read_only_manager');
+  const hostId = await insertHost(tenantId, 60_000);
+  await makePolicy(tenantId, adminToken, { sustainedSeconds: 0 });
+  await insertSample(tenantId, hostId, 'temperature_c', 85, 5_000);
+  await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  const incidents = await listIncidents(tenantId, adminToken);
+  const incidentId = incidents[0].id as string;
+
+  // read_only_manager cannot act on incidents.
+  const roAck = await req('POST', `/v1/tenants/${ro.tenantId}/incidents/${incidentId}/acknowledge`, undefined, ro.userToken);
+  assert.equal(roAck.status, 403);
+
+  const ack = await req('POST', `/v1/tenants/${tenantId}/incidents/${incidentId}/acknowledge`, undefined, userToken);
+  assert.equal(ack.status, 200);
+  const assign = await req('POST', `/v1/tenants/${tenantId}/incidents/${incidentId}/assign`, { userId }, userToken);
+  assert.equal(assign.status, 200);
+  const note = await req('POST', `/v1/tenants/${tenantId}/incidents/${incidentId}/notes`, { body: 'Fan checked, dust in heatsink.' }, userToken);
+  assert.equal(note.status, 201);
+  const severity = await req('POST', `/v1/tenants/${tenantId}/incidents/${incidentId}/severity`, { severity: 'warning' }, userToken);
+  assert.equal(severity.status, 200);
+
+  const detail = await req('GET', `/v1/tenants/${tenantId}/incidents/${incidentId}`, undefined, adminToken);
+  assert.equal(detail.status, 200);
+  const incident = detail.json.incident as Record<string, unknown>;
+  assert.equal(incident.status, 'in_progress');
+  assert.equal(incident.assignedTo, userId);
+  assert.equal(incident.severity, 'warning');
+  assert.ok(incident.acknowledgedAt);
+  const notes = detail.json.notes as Record<string, unknown>[];
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].body, 'Fan checked, dust in heatsink.');
+  const events = detail.json.events as Record<string, unknown>[];
+  assert.deepEqual(
+    events.map((e) => e.eventType),
+    ['opened', 'acknowledged', 'assigned', 'note_added', 'severity_changed']
+  );
+
+  // Cross-tenant incident access returns 404: the caller is a legitimate
+  // member of the URL tenant, but the incident is not theirs, so its
+  // existence is not revealed.
+  const other = await makeTenant();
+  const cross = await req('GET', `/v1/tenants/${other.tenantId}/incidents/${incidentId}`, undefined, other.adminToken);
+  assert.equal(cross.status, 404);
+
+  const resolved = await req('POST', `/v1/tenants/${tenantId}/incidents/${incidentId}/resolve`, undefined, userToken);
+  assert.equal(resolved.status, 200);
+  const after = await req('GET', `/v1/tenants/${tenantId}/incidents/${incidentId}`, undefined, adminToken);
+  assert.equal((after.json.incident as Record<string, unknown>).status, 'resolved');
+
+  // Actions on a resolved incident are rejected.
+  const lateAck = await req('POST', `/v1/tenants/${tenantId}/incidents/${incidentId}/acknowledge`, undefined, userToken);
+  assert.equal(lateAck.status, 400);
+});
+
+test('audit history is append-only and readable per tenant', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const hostId = await insertHost(tenantId, 60_000);
+  await makePolicy(tenantId, adminToken, { sustainedSeconds: 0 });
+  await insertSample(tenantId, hostId, 'temperature_c', 85, 5_000);
+  await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+
+  const auditRes = await req('GET', `/v1/tenants/${tenantId}/audit`, undefined, adminToken);
+  assert.equal(auditRes.status, 200);
+  const actions = (auditRes.json.events as Record<string, unknown>[]).map((e) => e.action as string);
+  assert.ok(actions.includes('policy_created'));
+  assert.ok(actions.includes('incident_opened'));
+
+  await assert.rejects(pool.query('UPDATE audit_events SET action = $1 WHERE tenant_id = $2', ['tampered', tenantId]));
+  await assert.rejects(pool.query('DELETE FROM audit_events WHERE tenant_id = $1', [tenantId]));
+  const still = await pool.query('SELECT count(*)::int AS n FROM audit_events WHERE tenant_id = $1', [tenantId]);
+  assert.ok(still.rows[0].n > 0);
+});
+
+test('fleet export is a tenant-scoped CSV and the SSE stream requires auth', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const other = await makeTenant();
+  const hostId = await insertHost(tenantId, 60_000);
+  await insertSample(tenantId, hostId, 'temperature_c', 55, 30_000);
+
+  const csv = await req('GET', `/v1/tenants/${tenantId}/fleet/export`, undefined, adminToken);
+  assert.equal(csv.status, 200);
+  assert.ok(csv.text.startsWith('host_id,name,agent_version,last_seen_at,health,temperature_c,cpu_percent,memory_percent\n'));
+  assert.ok(csv.text.includes(hostId));
+  assert.ok(csv.text.includes('healthy'));
+
+  const cross = await req('GET', `/v1/tenants/${tenantId}/fleet/export`, undefined, other.adminToken);
+  assert.equal(cross.status, 403);
+
+  const noAuth = await fetch(`${baseUrl}/v1/tenants/${tenantId}/fleet/stream`);
+  assert.equal(noAuth.status, 401);
+  await noAuth.text().catch(() => undefined);
+
+  // Authenticated stream delivers a snapshot as the first event.
+  const streamRes = await fetch(`${baseUrl}/v1/tenants/${tenantId}/fleet/stream`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(streamRes.status, 200);
+  assert.ok((streamRes.headers.get('content-type') ?? '').includes('text/event-stream'));
+  const reader = streamRes.body?.getReader();
+  assert.ok(reader);
+  const first = await reader.read();
+  const chunk = new TextDecoder().decode(first.value);
+  assert.ok(chunk.startsWith('data: '));
+  const snapshot = JSON.parse(chunk.slice('data: '.length).trim()) as Record<string, unknown>;
+  assert.equal((snapshot.hosts as unknown[]).length, 1);
+  await reader.cancel();
+});

@@ -22,6 +22,7 @@ import {
   type Role
 } from './auth.js';
 import { pool as defaultPool } from './store.js';
+import { evaluateTenant, healthState, SENSOR_WINDOW_MS, type HealthState } from './evaluate.js';
 import type pg from 'pg';
 
 type Db = Pick<pg.Pool, 'connect' | 'query'>;
@@ -120,6 +121,126 @@ const createUserSchema = z.object({
   password: z.string().min(8).max(200),
   role: z.enum(['tenant_admin', 'analyst', 'read_only_manager'])
 });
+
+// --- Issue #8: dashboard / incident workflow ---
+
+const policySchema = z.object({
+  name: z.string().min(1).max(200),
+  metric: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
+  warningThreshold: z.number().finite(),
+  criticalThreshold: z.number().finite(),
+  sustainedSeconds: z.number().int().min(0).max(86400).default(0),
+  hysteresis: z.number().finite().min(0).default(0),
+  enabled: z.boolean().default(true)
+});
+const policyPatchSchema = policySchema.partial();
+const assignSchema = z.object({ userId: uuidSchema });
+const noteSchema = z.object({ body: z.string().min(1).max(4000) });
+const severitySchema = z.object({ severity: z.enum(['warning', 'critical']) });
+
+function policyValid(p: {
+  warningThreshold: number;
+  criticalThreshold: number;
+  hysteresis: number;
+}): boolean {
+  return (
+    p.warningThreshold < p.criticalThreshold &&
+    p.hysteresis < p.criticalThreshold - p.warningThreshold
+  );
+}
+
+interface LatestMetric {
+  value: number;
+  observedAt: string;
+}
+interface FleetHost {
+  id: string;
+  name: string | null;
+  agentVersion: string;
+  lastSeenAt: string;
+  health: HealthState;
+  sensors: Record<string, boolean>;
+  latest: Record<string, LatestMetric>;
+}
+
+/** Fleet snapshot: one entry per host with latest values and health state. */
+async function fleetSnapshot(
+  db: Db,
+  tenantId: string,
+  now = new Date()
+): Promise<{ tenantId: string; generatedAt: string; counts: Record<string, number>; hosts: FleetHost[] }> {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await setTenant(client, tenantId);
+    const hosts = await client.query(
+      `SELECT id, name, agent_version AS "agentVersion", last_seen_at AS "lastSeenAt"
+       FROM hosts WHERE tenant_id = $1 ORDER BY last_seen_at DESC`,
+      [tenantId]
+    );
+    const windowStart = new Date(now.getTime() - SENSOR_WINDOW_MS);
+    const seen = await client.query(
+      `SELECT host_id AS "hostId", name FROM metric_samples
+       WHERE tenant_id = $1 AND observed_at >= $2 GROUP BY host_id, name`,
+      [tenantId, windowStart]
+    );
+    const latest = await client.query(
+      `SELECT DISTINCT ON (host_id, name) host_id AS "hostId", name, value, observed_at AS "observedAt"
+       FROM metric_samples WHERE tenant_id = $1 ORDER BY host_id, name, observed_at DESC`,
+      [tenantId]
+    );
+    await client.query('COMMIT');
+
+    const seenByHost = new Map<string, Set<string>>();
+    for (const row of seen.rows as { hostId: string; name: string }[]) {
+      const set = seenByHost.get(row.hostId) ?? new Set<string>();
+      set.add(row.name);
+      seenByHost.set(row.hostId, set);
+    }
+    const latestByHost = new Map<string, { latest: Record<string, LatestMetric>; newest: Date | null }>();
+    for (const row of latest.rows as { hostId: string; name: string; value: number; observedAt: string }[]) {
+      const entry = latestByHost.get(row.hostId) ?? { latest: {}, newest: null };
+      entry.latest[row.name] = { value: row.value, observedAt: row.observedAt };
+      const at = new Date(row.observedAt);
+      if (!entry.newest || at > entry.newest) entry.newest = at;
+      latestByHost.set(row.hostId, entry);
+    }
+
+    const counts: Record<string, number> = { total: 0, healthy: 0, stale: 0, offline: 0, sensor_missing: 0 };
+    const out: FleetHost[] = [];
+    for (const h of hosts.rows as { id: string; name: string | null; agentVersion: string; lastSeenAt: string }[]) {
+      const sensors = seenByHost.get(h.id) ?? new Set<string>();
+      const latestEntry = latestByHost.get(h.id);
+      const health = healthState(
+        new Date(h.lastSeenAt),
+        latestEntry?.newest ?? null,
+        sensors.has('temperature_c'),
+        now
+      );
+      counts.total += 1;
+      counts[health] += 1;
+      out.push({
+        id: h.id,
+        name: h.name,
+        agentVersion: h.agentVersion,
+        lastSeenAt: new Date(h.lastSeenAt).toISOString(),
+        health,
+        sensors: {
+          temperature_c: sensors.has('temperature_c'),
+          cpu_percent: sensors.has('cpu_percent'),
+          memory_percent: sensors.has('memory_percent')
+        },
+        latest: latestEntry?.latest ?? {}
+      });
+    }
+    return { tenantId, generatedAt: now.toISOString(), counts, hosts: out };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
 
 export interface CreateAppOptions {
   jwtSecret?: string;
@@ -740,6 +861,737 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     })
   );
 
+  // --- Issue #8: dashboard / incident workflow ---
+
+  function tenantParam(req: Request, res: Response): string | null {
+    const parsed = tenantIdSchema.safeParse(req.params.tenantId);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'invalid_payload' });
+      return null;
+    }
+    return parsed.data;
+  }
+
+  app.get(
+    '/v1/tenants/:tenantId/fleet',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      res.json(await fleetSnapshot(db, tenantId));
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/fleet/export',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const snapshot = await fleetSnapshot(db, tenantId);
+      const esc = (v: string | number | null | undefined): string => {
+        const s = v === null || v === undefined ? '' : String(v);
+        return `"${s.replace(/"/g, '""')}"`;
+      };
+      const lines = [
+        'host_id,name,agent_version,last_seen_at,health,temperature_c,cpu_percent,memory_percent'
+      ];
+      for (const h of snapshot.hosts) {
+        lines.push(
+          [
+            esc(h.id),
+            esc(h.name),
+            esc(h.agentVersion),
+            esc(h.lastSeenAt),
+            esc(h.health),
+            esc(h.latest.temperature_c?.value),
+            esc(h.latest.cpu_percent?.value),
+            esc(h.latest.memory_percent?.value)
+          ].join(',')
+        );
+      }
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="servitor-fleet.csv"');
+      res.send(lines.join('\n') + '\n');
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/fleet/stream',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      // Live subscription: auth is enforced before streaming starts.
+      // Snapshot poll (5 s), not a push feed — see the issue #8 design doc.
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive'
+      });
+      let closed = false;
+      const push = async (): Promise<void> => {
+        if (closed) return;
+        try {
+          const snapshot = await fleetSnapshot(db, tenantId);
+          res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+        } catch {
+          // A failed snapshot must not kill the stream; the next tick retries.
+        }
+      };
+      await push();
+      const timer = setInterval(() => void push(), 5000);
+      req.on('close', () => {
+        closed = true;
+        clearInterval(timer);
+      });
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/hosts/:hostId',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const hostId = uuidSchema.safeParse(req.params.hostId);
+      if (!hostId.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const snapshot = await fleetSnapshot(db, tenantId);
+      const host = snapshot.hosts.find((h) => h.id === hostId.data);
+      if (!host) {
+        res.status(404).json({ error: 'host_not_found' });
+        return;
+      }
+      const metric = req.query.metric ? z.enum(['temperature_c', 'cpu_percent', 'memory_percent']).safeParse(req.query.metric) : null;
+      if (req.query.metric && (!metric || !metric.success)) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const limit = Math.min(Math.max(Number(req.query.limit ?? 100) || 100, 1), 1000);
+      const from = typeof req.query.from === 'string' ? new Date(req.query.from) : null;
+      const to = typeof req.query.to === 'string' ? new Date(req.query.to) : null;
+      if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime()))) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const params: unknown[] = [tenantId, hostId.data];
+        let where = 'tenant_id = $1 AND host_id = $2';
+        if (metric?.success) {
+          params.push(metric.data);
+          where += ` AND name = $${params.length}`;
+        }
+        if (from) {
+          params.push(from);
+          where += ` AND observed_at >= $${params.length}`;
+        }
+        if (to) {
+          params.push(to);
+          where += ` AND observed_at <= $${params.length}`;
+        }
+        params.push(limit);
+        const history = await client.query(
+          `SELECT name, value, unit, source, observed_at AS "observedAt"
+           FROM metric_samples WHERE ${where} ORDER BY observed_at DESC LIMIT $${params.length}`,
+          params
+        );
+        await client.query('COMMIT');
+        res.json({ host, history: history.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/policies',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const policies = await client.query(
+          `SELECT id, tenant_id AS "tenantId", name, metric,
+                  warning_threshold AS "warningThreshold", critical_threshold AS "criticalThreshold",
+                  sustained_seconds AS "sustainedSeconds", hysteresis, enabled, version,
+                  created_at AS "createdAt", updated_at AS "updatedAt"
+           FROM alert_policies WHERE tenant_id = $1 ORDER BY created_at`,
+          [tenantId]
+        );
+        await client.query('COMMIT');
+        res.json({ policies: policies.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/policies',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const parsed = policySchema.safeParse(req.body);
+      if (!parsed.success || !policyValid(parsed.data)) {
+        res.status(400).json({ error: 'invalid_policy', details: parsed.success ? undefined : parsed.error.flatten() });
+        return;
+      }
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const p = parsed.data;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const created = await client.query(
+          `INSERT INTO alert_policies
+             (tenant_id, name, metric, warning_threshold, critical_threshold, sustained_seconds, hysteresis, enabled, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           RETURNING id, version`,
+          [tenantId, p.name, p.metric, p.warningThreshold, p.criticalThreshold, p.sustainedSeconds, p.hysteresis, p.enabled, admin.id]
+        );
+        const policyId = created.rows[0].id as string;
+        await client.query(
+          `INSERT INTO alert_policy_versions
+             (policy_id, tenant_id, version, name, metric, warning_threshold, critical_threshold, sustained_seconds, hysteresis, enabled, changed_by)
+           VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [policyId, tenantId, p.name, p.metric, p.warningThreshold, p.criticalThreshold, p.sustainedSeconds, p.hysteresis, p.enabled, admin.id]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'policy_created',
+          subjectType: 'policy',
+          subjectId: policyId,
+          details: { name: p.name, metric: p.metric, version: 1 }
+        });
+        await client.query('COMMIT');
+        res.status(201).json({
+          policy: { id: policyId, tenantId, ...p, version: 1 }
+        });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.patch(
+    '/v1/tenants/:tenantId/policies/:policyId',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const policyId = uuidSchema.safeParse(req.params.policyId);
+      const parsed = policyPatchSchema.safeParse(req.body);
+      if (!tenantId || !policyId.success || !parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const current = await client.query(
+          `SELECT id, name, metric, warning_threshold AS "warningThreshold",
+                  critical_threshold AS "criticalThreshold", sustained_seconds AS "sustainedSeconds",
+                  hysteresis, enabled, version
+           FROM alert_policies WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
+          [policyId.data, tenantId]
+        );
+        if (current.rowCount === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'policy_not_found' });
+          return;
+        }
+        const merged = { ...current.rows[0], ...parsed.data };
+        if (!policyValid(merged as { warningThreshold: number; criticalThreshold: number; hysteresis: number })) {
+          await client.query('ROLLBACK');
+          res.status(400).json({ error: 'invalid_policy' });
+          return;
+        }
+        const newVersion = (current.rows[0].version as number) + 1;
+        await client.query(
+          `UPDATE alert_policies SET name = $2, metric = $3, warning_threshold = $4,
+                  critical_threshold = $5, sustained_seconds = $6, hysteresis = $7,
+                  enabled = $8, version = $9, updated_at = now()
+           WHERE id = $1`,
+          [
+            policyId.data,
+            merged.name,
+            merged.metric,
+            merged.warningThreshold,
+            merged.criticalThreshold,
+            merged.sustainedSeconds,
+            merged.hysteresis,
+            merged.enabled,
+            newVersion
+          ]
+        );
+        await client.query(
+          `INSERT INTO alert_policy_versions
+             (policy_id, tenant_id, version, name, metric, warning_threshold, critical_threshold, sustained_seconds, hysteresis, enabled, changed_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          [
+            policyId.data,
+            tenantId,
+            newVersion,
+            merged.name,
+            merged.metric,
+            merged.warningThreshold,
+            merged.criticalThreshold,
+            merged.sustainedSeconds,
+            merged.hysteresis,
+            merged.enabled,
+            admin.id
+          ]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'policy_updated',
+          subjectType: 'policy',
+          subjectId: policyId.data,
+          details: { version: newVersion }
+        });
+        await client.query('COMMIT');
+        res.json({
+          policy: {
+            id: policyId.data,
+            tenantId,
+            name: merged.name,
+            metric: merged.metric,
+            warningThreshold: merged.warningThreshold,
+            criticalThreshold: merged.criticalThreshold,
+            sustainedSeconds: merged.sustainedSeconds,
+            hysteresis: merged.hysteresis,
+            enabled: merged.enabled,
+            version: newVersion
+          }
+        });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/evaluate',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'analyst');
+      if (!user) return;
+      const result = await evaluateTenant(db, tenantId);
+      res.json(result);
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/incidents',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const status = typeof req.query.status === 'string' ? req.query.status : null;
+      const severity = typeof req.query.severity === 'string' ? req.query.severity : null;
+      const hostId = typeof req.query.hostId === 'string' ? req.query.hostId : null;
+      if (
+        (status && !['open', 'in_progress', 'resolved'].includes(status)) ||
+        (severity && !['warning', 'critical'].includes(severity)) ||
+        (hostId && !uuidSchema.safeParse(hostId).success)
+      ) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const params: unknown[] = [tenantId];
+        let where = 'tenant_id = $1';
+        if (status) {
+          params.push(status);
+          where += ` AND status = $${params.length}`;
+        }
+        if (severity) {
+          params.push(severity);
+          where += ` AND severity = $${params.length}`;
+        }
+        if (hostId) {
+          params.push(hostId);
+          where += ` AND host_id = $${params.length}`;
+        }
+        const incidents = await client.query(
+          `SELECT id, tenant_id AS "tenantId", host_id AS "hostId", rule_key AS "ruleKey",
+                  severity, status, policy_id AS "policyId", policy_version AS "policyVersion",
+                  metric, current_value AS "currentValue",
+                  acknowledged_by AS "acknowledgedBy", acknowledged_at AS "acknowledgedAt",
+                  assigned_to AS "assignedTo", opened_at AS "openedAt", resolved_at AS "resolvedAt"
+           FROM incidents WHERE ${where} ORDER BY opened_at DESC LIMIT 200`,
+          params
+        );
+        await client.query('COMMIT');
+        res.json({ incidents: incidents.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/incidents/:incidentId',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const incidentId = uuidSchema.safeParse(req.params.incidentId);
+      if (!incidentId.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const incident = await client.query(
+          `SELECT id, tenant_id AS "tenantId", host_id AS "hostId", rule_key AS "ruleKey",
+                  severity, status, policy_id AS "policyId", policy_version AS "policyVersion",
+                  metric, current_value AS "currentValue",
+                  acknowledged_by AS "acknowledgedBy", acknowledged_at AS "acknowledgedAt",
+                  assigned_to AS "assignedTo", opened_at AS "openedAt", resolved_at AS "resolvedAt"
+           FROM incidents WHERE id = $1 AND tenant_id = $2`,
+          [incidentId.data, tenantId]
+        );
+        if (incident.rowCount === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'incident_not_found' });
+          return;
+        }
+        const notes = await client.query(
+          `SELECT id, author_id AS "authorId", body, created_at AS "createdAt"
+           FROM incident_notes WHERE incident_id = $1 ORDER BY created_at`,
+          [incidentId.data]
+        );
+        const events = await client.query(
+          `SELECT id, actor_id AS "actorId", event_type AS "eventType",
+                  from_value AS "fromValue", to_value AS "toValue", created_at AS "createdAt"
+           FROM incident_events WHERE incident_id = $1 ORDER BY created_at`,
+          [incidentId.data]
+        );
+        await client.query('COMMIT');
+        res.json({ incident: incident.rows[0], notes: notes.rows, events: events.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  /** Load an open/in-progress incident of this tenant, or send 404. */
+  async function loadOpenIncident(
+    client: pg.PoolClient,
+    tenantId: string,
+    incidentId: string,
+    res: Response
+  ): Promise<{ id: string; status: string; severity: string } | null> {
+    const found = await client.query(
+      `SELECT id, status, severity FROM incidents WHERE id = $1 AND tenant_id = $2`,
+      [incidentId, tenantId]
+    );
+    if (found.rowCount === 0) {
+      res.status(404).json({ error: 'incident_not_found' });
+      return null;
+    }
+    return found.rows[0] as { id: string; status: string; severity: string };
+  }
+
+  async function incidentAction(
+    req: AuthedRequest,
+    res: Response,
+    run: (client: pg.PoolClient, incident: { id: string; status: string; severity: string }) => Promise<void>
+  ): Promise<void> {
+    const tenantId = tenantParam(req, res);
+    if (!tenantId) return;
+    const incidentId = uuidSchema.safeParse(req.params.incidentId);
+    if (!incidentId.success) {
+      res.status(400).json({ error: 'invalid_payload' });
+      return;
+    }
+    const user = await requireTenant(req, res, tenantId, 'analyst');
+    if (!user) return;
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+      await setTenant(client, tenantId);
+      const incident = await loadOpenIncident(client, tenantId, incidentId.data, res);
+      if (!incident) {
+        await client.query('ROLLBACK');
+        return;
+      }
+      await run(client, incident);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/acknowledge',
+    asyncHandler(async (req, res) => {
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        await client.query(
+          `UPDATE incidents SET acknowledged_by = $2, acknowledged_at = now() WHERE id = $1`,
+          [incident.id, user.id]
+        );
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type) VALUES ($1, $2, $3, 'acknowledged')`,
+          [incident.id, req.params.tenantId, user.id]
+        );
+        const tenantId = req.params.tenantId as string;
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_acknowledged',
+          subjectType: 'incident',
+          subjectId: incident.id
+        });
+        done = true;
+      });
+      if (done) res.json({ acknowledged: true });
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/assign',
+    asyncHandler(async (req, res) => {
+      const parsed = assignSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        const tenantId = req.params.tenantId as string;
+        const member = await client.query(
+          'SELECT 1 FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2',
+          [tenantId, parsed.data.userId]
+        );
+        if (member.rowCount === 0) {
+          res.status(400).json({ error: 'assignee_not_member' });
+          return;
+        }
+        await client.query(
+          `UPDATE incidents SET assigned_to = $2, status = 'in_progress' WHERE id = $1`,
+          [incident.id, parsed.data.userId]
+        );
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type, to_value) VALUES ($1, $2, $3, 'assigned', $4)`,
+          [incident.id, tenantId, user.id, parsed.data.userId]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_assigned',
+          subjectType: 'incident',
+          subjectId: incident.id,
+          details: { assignedTo: parsed.data.userId }
+        });
+        done = true;
+      });
+      if (done) res.json({ assigned: true });
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/notes',
+    asyncHandler(async (req, res) => {
+      const parsed = noteSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        const tenantId = req.params.tenantId as string;
+        const note = await client.query(
+          `INSERT INTO incident_notes (incident_id, tenant_id, author_id, body)
+           VALUES ($1, $2, $3, $4) RETURNING id, body, created_at AS "createdAt"`,
+          [incident.id, tenantId, user.id, parsed.data.body]
+        );
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type) VALUES ($1, $2, $3, 'note_added')`,
+          [incident.id, tenantId, user.id]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_note_added',
+          subjectType: 'incident',
+          subjectId: incident.id,
+          details: { noteId: note.rows[0].id }
+        });
+        done = true;
+        res.status(201).json({ note: note.rows[0] });
+      });
+      void done;
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/severity',
+    asyncHandler(async (req, res) => {
+      const parsed = severitySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        const tenantId = req.params.tenantId as string;
+        await client.query(`UPDATE incidents SET severity = $2 WHERE id = $1`, [
+          incident.id,
+          parsed.data.severity
+        ]);
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type, from_value, to_value)
+           VALUES ($1, $2, $3, 'severity_changed', $4, $5)`,
+          [incident.id, tenantId, user.id, incident.severity, parsed.data.severity]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_severity_changed',
+          subjectType: 'incident',
+          subjectId: incident.id,
+          details: { from: incident.severity, to: parsed.data.severity }
+        });
+        done = true;
+      });
+      if (done) res.json({ severity: parsed.data.severity });
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/resolve',
+    asyncHandler(async (req, res) => {
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        const tenantId = req.params.tenantId as string;
+        await client.query(
+          `UPDATE incidents SET status = 'resolved', resolved_at = now() WHERE id = $1`,
+          [incident.id]
+        );
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type, from_value, to_value)
+           VALUES ($1, $2, $3, 'resolved', $4, 'resolved')`,
+          [incident.id, tenantId, user.id, incident.status]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_resolved',
+          subjectType: 'incident',
+          subjectId: incident.id
+        });
+        done = true;
+      });
+      if (done) res.json({ resolved: true });
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/audit',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const limit = Math.min(Math.max(Number(req.query.limit ?? 100) || 100, 1), 500);
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const events = await client.query(
+          `SELECT id, tenant_id AS "tenantId", actor_id AS "actorId", action,
+                  subject_type AS "subjectType", subject_id AS "subjectId",
+                  details, created_at AS "createdAt"
+           FROM audit_events WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2`,
+          [tenantId, limit]
+        );
+        await client.query('COMMIT');
+        res.json({ events: events.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
   // --- Telemetry (per-agent credential; dev shared token only in dev) ---
 
   function devSharedTokenMatches(req: Request): boolean {
@@ -823,6 +1675,10 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           }
         }
         await client.query('COMMIT');
+        // Evaluate alert policies asynchronously: never fail the 202.
+        void evaluateTenant(db, tenantId).catch((error: unknown) =>
+          console.error('evaluation_failed', error)
+        );
         res.status(202).json({ accepted: true, duplicate: inserted.rowCount === 0 });
       } catch (error) {
         await client.query('ROLLBACK').catch(() => undefined);
