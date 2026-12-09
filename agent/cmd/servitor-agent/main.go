@@ -35,6 +35,8 @@ type batch struct {
 	Metrics      []sample `json:"metrics"`
 }
 
+var version = "0.1.0"
+
 func main() {
 	api := flag.String("api", "", "Servitor API base URL")
 	token := flag.String("token", "", "agent bearer token (development fallback only; prefer enrollment)")
@@ -68,7 +70,7 @@ func main() {
 			log.Printf("batch id: %v", err)
 			continue
 		}
-		body := batch{HostID: *hostID, AgentVersion: "0.1.0", Sequence: sequence, BatchID: id, Metrics: make([]sample, 0, len(metrics))}
+		body := batch{HostID: *hostID, AgentVersion: version, Sequence: sequence, BatchID: id, Metrics: make([]sample, 0, len(metrics))}
 		for _, m := range metrics {
 			body.Metrics = append(body.Metrics, sample{Name: m.Name, Value: m.Value, Unit: m.Unit, Source: m.Source, ObservedAt: time.Now().UTC()})
 		}

@@ -36,4 +36,6 @@ Use a distinct `BENCHMARK_HOST_CLASS` and output file for every host/run. The ou
 
 ## Measurement status
 
-No representative-host measurements are checked in yet. Capture results on the profiles above before presenting the targets as measured performance.
+No representative-host measurements are checked in yet. CI builds and tests the agent on GitHub-hosted Linux runners, but those runners are not the reference hardware profiles above. Capture and retain at least three runs per profile with the specified host metadata before presenting the targets as measured performance.
+
+The harness measures agent CPU and RSS only. It does not measure database/API load, policy evaluation latency, notification dispatch, or provider delivery latency. For an end-to-end thermal test, record the time from the sample being accepted to the notification intent/dispatch outcome separately from any time a downstream email or push provider takes to deliver it. The current API records notification attempts as `skipped`; therefore there is no provider-delivery measurement to report.
