@@ -67,6 +67,7 @@ The agent stores the returned per-agent credential in `./data/agent-credential` 
 
 ## Repository map
 
+- [Servitor product website](services/web/README.md) — static, dependency-free landing page for the product vision and MVP status.
 - [Product and architecture blueprint](docs/SERVITOR_PRODUCT_ARCHITECTURE_BLUEPRINT.md)
 - [Linux host preparation guide](Servitor_Linux_Host_Guide.md)
 - [Agent entry point](agent/cmd/servitor-agent/main.go) and [Linux collectors](agent/internal/collect/collect_linux.go)

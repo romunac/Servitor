@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createClient } from 'redis';
 import { z } from 'zod';
@@ -350,21 +351,38 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   // --- Health / readiness ---
 
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
-  app.get('/ready', async (_req, res) => {
-    try {
-      await db.query('SELECT 1');
-      if (!redis.isReady) throw new Error('Redis is not ready');
-      res.json({ status: 'ready' });
-    } catch {
-      res.status(503).json({ status: 'not_ready' });
+  app.get(
+    '/ready',
+    rateLimit({
+      windowMs: 60 * 1000,
+      limit: 600,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { error: 'too_many_requests' }
+    }),
+    async (_req, res) => {
+      try {
+        await db.query('SELECT 1');
+        if (!redis.isReady) throw new Error('Redis is not ready');
+        res.json({ status: 'ready' });
+      } catch {
+        res.status(503).json({ status: 'not_ready' });
+      }
     }
-  });
+  );
 
   // --- User auth endpoints ---
 
   app.post(
     '/v1/auth/register',
-    asyncHandler(async (req, res) => {
+    rateLimit({
+      windowMs: 15 * 60 * 1000,
+      limit: 50,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { error: 'too_many_requests' }
+    }),
+    async (req, res) => {
       const parsed = registerSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
@@ -405,7 +423,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           res.status(403).json({ error: 'registration_closed' });
           return;
         }
-        const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+        const admin = await requireTenant(req as AuthedRequest, res, tenantId, 'tenant_admin');
         if (!admin) return;
         await client.query('BEGIN');
         let user = await client.query('SELECT id, email FROM users WHERE email = $1', [email]);
@@ -437,11 +455,18 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       } finally {
         client.release();
       }
-    })
+    }
   );
 
   app.post(
     '/v1/auth/login',
+    rateLimit({
+      windowMs: 15 * 60 * 1000,
+      limit: 50,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { error: 'too_many_requests' }
+    }),
     asyncHandler(async (req, res) => {
       const parsed = loginSchema.safeParse(req.body);
       if (!parsed.success) {
