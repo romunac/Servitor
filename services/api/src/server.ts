@@ -372,7 +372,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       legacyHeaders: false,
       message: { error: 'too_many_requests' }
     }),
-    asyncHandler(async (req, res) => {
+    async (req, res) => {
       const parsed = registerSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
@@ -413,7 +413,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           res.status(403).json({ error: 'registration_closed' });
           return;
         }
-        const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+        const admin = await requireTenant(req as AuthedRequest, res, tenantId, 'tenant_admin');
         if (!admin) return;
         await client.query('BEGIN');
         let user = await client.query('SELECT id, email FROM users WHERE email = $1', [email]);
@@ -445,7 +445,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       } finally {
         client.release();
       }
-    })
+    }
   );
 
   app.post(
