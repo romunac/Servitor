@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createClient } from 'redis';
 import { z } from 'zod';
@@ -251,6 +252,20 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const app = express();
   const redis = createClient({ url: process.env.REDIS_URL });
   const batchSchema = makeBatchSchema(Number(process.env.MAX_BATCH_SIZE ?? 250));
+  const registerRateLimit = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 50,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'too_many_requests' }
+  });
+  const loginRateLimit = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 50,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'too_many_requests' }
+  });
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb', strict: true }));
@@ -364,6 +379,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
 
   app.post(
     '/v1/auth/register',
+    registerRateLimit,
     asyncHandler(async (req, res) => {
       const parsed = registerSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -442,6 +458,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
 
   app.post(
     '/v1/auth/login',
+    loginRateLimit,
     asyncHandler(async (req, res) => {
       const parsed = loginSchema.safeParse(req.body);
       if (!parsed.success) {

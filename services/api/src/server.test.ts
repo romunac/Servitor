@@ -280,3 +280,12 @@ test('RBAC: analysts cannot enroll or rotate; cross-tenant reads are denied', as
   const anon = await req('GET', `/v1/tenants/${tenantId}/hosts`);
   assert.equal(anon.status, 401);
 });
+
+test('registration requests are rate limited', async () => {
+  const statuses: number[] = [];
+  for (let attempt = 0; attempt < 52; attempt += 1) {
+    const response = await req('POST', '/v1/auth/register', {});
+    statuses.push(response.status);
+  }
+  assert.ok(statuses.includes(429));
+});
