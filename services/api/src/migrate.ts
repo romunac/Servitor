@@ -3,11 +3,15 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { pool } from './store.js';
 
+const migrations = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql'];
+
 try {
-  const path = fileURLToPath(new URL('./migrations/001_initial.sql', import.meta.url));
-  const sql = await readFile(path, 'utf8');
-  await pool.query(sql);
-  console.log('Migration applied');
+  for (const name of migrations) {
+    const path = fileURLToPath(new URL(`./migrations/${name}`, import.meta.url));
+    const sql = await readFile(path, 'utf8');
+    await pool.query(sql);
+    console.log(`Migration applied: ${name}`);
+  }
 } finally {
   await pool.end();
 }

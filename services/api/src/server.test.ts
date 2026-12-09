@@ -1,0 +1,282 @@
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+import { createHash, randomUUID } from 'node:crypto';
+import { createApp } from './server.js';
+
+// Integration tests for issue #7 against a real PostgreSQL database.
+// Requires DATABASE_URL to point at an empty test database (servitor_test).
+// The server under test runs on an ephemeral port; Redis is never connected.
+
+const DATABASE_URL =
+  process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
+const JWT_SECRET = 'test-jwt-secret-for-issue-7';
+const AGENT_TOKEN = 'dev-shared-token-for-tests';
+
+const pool = new pg.Pool({ connectionString: DATABASE_URL, max: 5 });
+let baseUrl = '';
+let server: ReturnType<ReturnType<typeof createApp>['listen']>;
+
+async function applyMigrations(): Promise<void> {
+  for (const name of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql']) {
+    const path = fileURLToPath(new URL(`./migrations/${name}`, import.meta.url));
+    await pool.query(await readFile(path, 'utf8'));
+  }
+}
+
+async function resetDb(): Promise<void> {
+  await pool.query(
+    'TRUNCATE notification_attempts, notification_intents, incident_notes, incident_events, alert_policy_versions, alert_policies, refresh_tokens, tenant_memberships, users, agent_credentials, enrollment_tokens, audit_events, metric_samples, metric_batches, incidents, hosts, tenants RESTART IDENTITY CASCADE'
+  );
+}
+
+async function req(
+  method: string,
+  path: string,
+  body?: unknown,
+  token?: string
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const text = await res.text();
+  return { status: res.status, json: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
+}
+
+function telemetryBody(hostId: string, batchId = randomUUID()) {
+  return {
+    hostId,
+    agentVersion: '0.1.0',
+    sequence: 1,
+    batchId,
+    metrics: [
+      { name: 'cpu_percent', value: 12.5, unit: 'percent', observedAt: new Date().toISOString() }
+    ]
+  };
+}
+
+before(async () => {
+  process.env.NODE_ENV = 'test';
+  process.env.AGENT_TOKEN = AGENT_TOKEN;
+  await applyMigrations();
+  const app = createApp(pool, { jwtSecret: JWT_SECRET });
+  await new Promise<void>((resolve) => {
+    server = app.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  baseUrl = `http://127.0.0.1:${port}`;
+});
+
+after(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await pool.end();
+});
+
+test('bootstrap register creates a tenant_admin, then registration closes', async () => {
+  await resetDb();
+  const first = await req('POST', '/v1/auth/register', {
+    email: 'admin@example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  assert.equal(first.status, 201);
+  assert.ok(first.json.accessToken);
+  assert.ok(first.json.refreshToken);
+  assert.ok(first.json.tenantId);
+
+  const second = await req('POST', '/v1/auth/register', {
+    email: 'other@example.com',
+    password: 'password-two'
+  });
+  assert.equal(second.status, 403);
+  assert.equal(second.json.error, 'registration_closed');
+});
+
+test('login rejects a wrong password and accepts the right one; refresh rotates', async () => {
+  await resetDb();
+  await req('POST', '/v1/auth/register', {
+    email: 'admin@example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  const wrong = await req('POST', '/v1/auth/login', { email: 'admin@example.com', password: 'nope' });
+  assert.equal(wrong.status, 401);
+  const ok = await req('POST', '/v1/auth/login', { email: 'admin@example.com', password: 'password-one' });
+  assert.equal(ok.status, 200);
+  assert.ok(ok.json.accessToken);
+
+  const refreshed = await req('POST', '/v1/auth/refresh', { refreshToken: ok.json.refreshToken });
+  assert.equal(refreshed.status, 200);
+  assert.ok(refreshed.json.accessToken);
+  // The old refresh token is revoked on rotation.
+  const replay = await req('POST', '/v1/auth/refresh', { refreshToken: ok.json.refreshToken });
+  assert.equal(replay.status, 401);
+
+  const loggedOut = await req('POST', '/v1/auth/logout', { refreshToken: refreshed.json.refreshToken });
+  assert.equal(loggedOut.status, 200);
+  const afterLogout = await req('POST', '/v1/auth/refresh', { refreshToken: refreshed.json.refreshToken });
+  assert.equal(afterLogout.status, 401);
+});
+
+test('enrollment happy path, replay, expiry, wrong host, and telemetry auth', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', {
+    email: 'admin@example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+  const hostId = randomUUID();
+
+  const enrollment = await req(
+    'POST',
+    '/v1/admin/enrollments',
+    { tenantId, hostId },
+    adminToken
+  );
+  assert.equal(enrollment.status, 201);
+  const enrollmentToken = enrollment.json.enrollmentToken as string;
+
+  // Wrong host is rejected before the token is consumed.
+  const wrongHost = await req('POST', '/v1/agents/enroll', {
+    enrollmentToken,
+    hostId: randomUUID()
+  });
+  assert.equal(wrongHost.status, 403);
+
+  const enrolled = await req('POST', '/v1/agents/enroll', { enrollmentToken, hostId });
+  assert.equal(enrolled.status, 201);
+  const credential = enrolled.json.credential as string;
+  assert.equal(enrolled.json.tenantId, tenantId);
+
+  // Replay of the same enrollment token is rejected.
+  const replay = await req('POST', '/v1/agents/enroll', { enrollmentToken, hostId });
+  assert.equal(replay.status, 401);
+
+  // Telemetry with the per-agent credential is accepted.
+  const ok = await req('POST', '/v1/telemetry', telemetryBody(hostId), credential);
+  assert.equal(ok.status, 202);
+  assert.equal(ok.json.accepted, true);
+
+  // The same credential for a different host is rejected, with no data written.
+  const mismatch = await req('POST', '/v1/telemetry', telemetryBody(randomUUID()), credential);
+  assert.equal(mismatch.status, 403);
+
+  // An unknown bearer is rejected.
+  const unknown = await req('POST', '/v1/telemetry', telemetryBody(hostId), 'not-a-credential');
+  assert.equal(unknown.status, 401);
+
+  // The dev shared token is rejected outside development mode (NODE_ENV=test).
+  const dev = await req('POST', '/v1/telemetry', telemetryBody(hostId), AGENT_TOKEN);
+  assert.equal(dev.status, 401);
+
+  // Expired enrollment tokens are rejected.
+  const expiredToken = 'expired-enrollment-token';
+  const expiredHash = createHash('sha256').update(expiredToken).digest('hex');
+  await pool.query(
+    `INSERT INTO enrollment_tokens (tenant_id, host_id, token_hash, expires_at)
+     VALUES ($1, $2, $3, now() - interval '1 minute')`,
+    [tenantId, hostId, expiredHash]
+  );
+  const expired = await req('POST', '/v1/agents/enroll', { enrollmentToken: expiredToken, hostId });
+  assert.equal(expired.status, 401);
+  assert.equal(expired.json.error, 'enrollment_expired');
+});
+
+test('rotation invalidates the old credential; revocation rejects telemetry immediately', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', {
+    email: 'admin@example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+  const hostId = randomUUID();
+  const enrollment = await req('POST', '/v1/admin/enrollments', { tenantId, hostId }, adminToken);
+  const enrolled = await req('POST', '/v1/agents/enroll', {
+    enrollmentToken: enrollment.json.enrollmentToken,
+    hostId
+  });
+  const oldCredential = enrolled.json.credential as string;
+
+  const rotated = await req(
+    'POST',
+    `/v1/admin/agents/${hostId}/rotate`,
+    { tenantId },
+    adminToken
+  );
+  assert.equal(rotated.status, 201);
+  const newCredential = rotated.json.credential as string;
+  assert.notEqual(newCredential, oldCredential);
+
+  const oldRejected = await req('POST', '/v1/telemetry', telemetryBody(hostId), oldCredential);
+  assert.equal(oldRejected.status, 401);
+  const newOk = await req('POST', '/v1/telemetry', telemetryBody(hostId), newCredential);
+  assert.equal(newOk.status, 202);
+
+  const revoked = await req(
+    'POST',
+    `/v1/admin/agents/${hostId}/revoke`,
+    { tenantId },
+    adminToken
+  );
+  assert.equal(revoked.status, 200);
+  const afterRevoke = await req('POST', '/v1/telemetry', telemetryBody(hostId), newCredential);
+  assert.equal(afterRevoke.status, 401);
+});
+
+test('RBAC: analysts cannot enroll or rotate; cross-tenant reads are denied', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', {
+    email: 'admin@example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+
+  const analyst = await req(
+    'POST',
+    '/v1/admin/users',
+    { tenantId, email: 'analyst@example.com', password: 'password-two', role: 'analyst' },
+    adminToken
+  );
+  assert.equal(analyst.status, 201);
+  const analystLogin = await req('POST', '/v1/auth/login', {
+    email: 'analyst@example.com',
+    password: 'password-two'
+  });
+  const analystToken = analystLogin.json.accessToken as string;
+
+  const hostId = randomUUID();
+  const denied = await req(
+    'POST',
+    '/v1/admin/enrollments',
+    { tenantId, hostId },
+    analystToken
+  );
+  assert.equal(denied.status, 403);
+
+  // Cross-tenant: an analyst of tenant A cannot list hosts of another tenant.
+  const otherTenant = randomUUID();
+  const cross = await req('GET', `/v1/tenants/${otherTenant}/hosts`, undefined, analystToken);
+  assert.equal(cross.status, 403);
+
+  // Own tenant: the analyst can read hosts (none yet).
+  const own = await req('GET', `/v1/tenants/${tenantId}/hosts`, undefined, analystToken);
+  assert.equal(own.status, 200);
+  assert.deepEqual(own.json.hosts, []);
+
+  // Unauthenticated reads are rejected.
+  const anon = await req('GET', `/v1/tenants/${tenantId}/hosts`);
+  assert.equal(anon.status, 401);
+});

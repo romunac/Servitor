@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -27,63 +28,186 @@ type sample struct {
 	ObservedAt time.Time `json:"observedAt"`
 }
 type batch struct {
-	HostID      string   `json:"hostId"`
-	AgentVersion string  `json:"agentVersion"`
-	Sequence    uint64   `json:"sequence"`
-	BatchID     string   `json:"batchId"`
-	Metrics     []sample `json:"metrics"`
+	HostID       string   `json:"hostId"`
+	AgentVersion string   `json:"agentVersion"`
+	Sequence     uint64   `json:"sequence"`
+	BatchID      string   `json:"batchId"`
+	Metrics      []sample `json:"metrics"`
 }
+
+var version = "0.1.0"
 
 func main() {
 	api := flag.String("api", "", "Servitor API base URL")
-	token := flag.String("token", "", "agent bearer token")
+	token := flag.String("token", "", "agent bearer token (development fallback only; prefer enrollment)")
+	enrollToken := flag.String("enroll-token", "", "one-time enrollment token (used once, then stored as a credential)")
+	credentialFile := flag.String("credential-file", "./data/agent-credential", "file holding the per-agent credential (0600)")
 	hostID := flag.String("host-id", "", "registered host UUID")
 	interval := flag.Duration("interval", 5*time.Second, "sample interval")
 	spool := flag.String("spool", "./data/spool.jsonl", "bounded offline spool file")
 	flag.Parse()
-	if *api == "" || *token == "" || *hostID == "" { log.Fatal("--api, --token, and --host-id are required") }
-	if *interval < time.Second { log.Fatal("--interval must be at least 1s") }
+	if *api == "" || *hostID == "" {
+		log.Fatal("--api and --host-id are required")
+	}
+	if *interval < time.Second {
+		log.Fatal("--interval must be at least 1s")
+	}
 	client := &http.Client{Timeout: 4 * time.Second}
+	credential, err := resolveCredential(*api, *enrollToken, *credentialFile, *token, *hostID, client)
+	if err != nil {
+		log.Fatalf("credential: %v", err)
+	}
 	var sequence uint64
 	for range time.Tick(*interval) {
 		sequence++
 		metrics := collect.Read()
-		if len(metrics) == 0 { log.Print("no supported metrics collected") ; continue }
+		if len(metrics) == 0 {
+			log.Print("no supported metrics collected")
+			continue
+		}
 		id, err := uuid()
-		if err != nil { log.Printf("batch id: %v", err); continue }
-		body := batch{HostID:*hostID, AgentVersion:"0.1.0", Sequence:sequence, BatchID:id, Metrics:make([]sample, 0, len(metrics))}
-		for _, m := range metrics { body.Metrics = append(body.Metrics, sample{Name:m.Name, Value:m.Value, Unit:m.Unit, Source:m.Source, ObservedAt:time.Now().UTC()}) }
+		if err != nil {
+			log.Printf("batch id: %v", err)
+			continue
+		}
+		body := batch{HostID: *hostID, AgentVersion: version, Sequence: sequence, BatchID: id, Metrics: make([]sample, 0, len(metrics))}
+		for _, m := range metrics {
+			body.Metrics = append(body.Metrics, sample{Name: m.Name, Value: m.Value, Unit: m.Unit, Source: m.Source, ObservedAt: time.Now().UTC()})
+		}
 		payload, err := json.Marshal(body)
-		if err != nil { log.Printf("encode: %v", err); continue }
-		if err := flush(*api, *token, *spool, client); err != nil { log.Printf("spool flush: %v", err) }
-		if err := send(*api, *token, payload, client); err != nil {
-			if err := appendBounded(*spool, payload, 5*1024*1024); err != nil { log.Printf("buffer failed: %v", err) }
+		if err != nil {
+			log.Printf("encode: %v", err)
+			continue
+		}
+		if err := flush(*api, credential, *spool, client); err != nil {
+			log.Printf("spool flush: %v", err)
+		}
+		if err := send(*api, credential, payload, client); err != nil {
+			if err := appendBounded(*spool, payload, 5*1024*1024); err != nil {
+				log.Printf("buffer failed: %v", err)
+			}
 		}
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
-		if math.IsNaN(float64(mem.Alloc)) { log.Print("agent runtime stats unavailable") }
+		if math.IsNaN(float64(mem.Alloc)) {
+			log.Print("agent runtime stats unavailable")
+		}
 	}
+}
+
+// resolveCredential picks the per-agent credential, in priority order:
+//  1. enrol once with --enroll-token and store the returned credential;
+//  2. load it from the credential file;
+//  3. fall back to --token (development only; the server rejects it
+//     outside development mode).
+//
+// The credential value is never logged.
+func resolveCredential(api, enrollToken, credentialFile, token, hostID string, client *http.Client) (string, error) {
+	if enrollToken != "" {
+		credential, err := enroll(api, enrollToken, hostID, client)
+		if err != nil {
+			return "", err
+		}
+		if err := saveCredential(credentialFile, credential); err != nil {
+			return "", err
+		}
+		return credential, nil
+	}
+	if stored, err := loadCredential(credentialFile); err == nil && strings.TrimSpace(stored) != "" {
+		return strings.TrimSpace(stored), nil
+	}
+	if token != "" {
+		return token, nil
+	}
+	return "", fmt.Errorf("provide --enroll-token, a credential file at %s, or --token (development only)", credentialFile)
+}
+
+// enroll exchanges a single-use enrollment token for a per-agent
+// credential, which the server returns once only.
+func enroll(api, enrollToken, hostID string, client *http.Client) (string, error) {
+	payload, err := json.Marshal(map[string]string{"enrollmentToken": enrollToken, "hostId": hostID})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(api, "/")+"/v1/agents/enroll", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusCreated {
+		return "", fmt.Errorf("enrollment failed: %s", resp.Status)
+	}
+	var result struct {
+		Credential string `json:"credential"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return "", err
+	}
+	if result.Credential == "" {
+		return "", fmt.Errorf("enrollment response contained no credential")
+	}
+	return result.Credential, nil
+}
+
+// saveCredential stores the credential with owner-only permissions.
+func saveCredential(path, credential string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(credential+"\n"), 0600)
+}
+
+// loadCredential reads a credential previously stored by saveCredential.
+func loadCredential(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 func send(api, token string, payload []byte, client *http.Client) error {
 	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(api, "/")+"/v1/telemetry", bytes.NewReader(payload))
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted { return fmt.Errorf("server returned %s", resp.Status) }
+	if resp.StatusCode != http.StatusAccepted {
+		return fmt.Errorf("server returned %s", resp.Status)
+	}
 	return nil
 }
 
 func appendBounded(path string, data []byte, limit int64) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil { return err }
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
 	info, err := os.Stat(path)
-	if err == nil && info.Size()+int64(len(data))+1 > limit { return fmt.Errorf("spool limit reached; oldest data retained") }
-	if err != nil && !os.IsNotExist(err) { return err }
+	if err == nil && info.Size()+int64(len(data))+1 > limit {
+		return fmt.Errorf("spool limit reached; oldest data retained")
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer f.Close()
 	_, err = fmt.Fprintf(f, "%s\n", data)
 	return err
@@ -91,8 +215,12 @@ func appendBounded(path string, data []byte, limit int64) error {
 
 func flush(api, token, path string, client *http.Client) error {
 	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) || len(data) == 0 { return nil }
-	if err != nil { return err }
+	if os.IsNotExist(err) || len(data) == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
 	for i, line := range lines {
 		if err := send(api, token, line, client); err != nil {
@@ -105,8 +233,11 @@ func flush(api, token, path string, client *http.Client) error {
 
 func uuid() (string, error) {
 	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil { return "", err }
-	b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
 	s := hex.EncodeToString(b)
 	return fmt.Sprintf("%s-%s-%s-%s-%s", s[:8], s[8:12], s[12:16], s[16:20], s[20:]), nil
 }

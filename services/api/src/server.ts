@@ -1,17 +1,80 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createClient } from 'redis';
 import { z } from 'zod';
-import { pool } from './store.js';
+import {
+  ACCESS_TOKEN_TTL_SECONDS,
+  REFRESH_TOKEN_TTL_SECONDS,
+  ENROLLMENT_TOKEN_TTL_SECONDS,
+  LOCAL_DEV_TENANT_ID,
+  devSharedTokenAllowed,
+  devSharedTokenWarning,
+  hashPassword,
+  hasRole,
+  isRole,
+  matchesHash,
+  randomToken,
+  sha256Hex,
+  signJwt,
+  verifyJwt,
+  verifyPassword,
+  type Role
+} from './auth.js';
+import { pool as defaultPool } from './store.js';
+import { evaluateTenant, healthState, SENSOR_WINDOW_MS, type HealthState } from './evaluate.js';
+import type pg from 'pg';
 
-const app = express();
-const port = Number(process.env.PORT ?? 8080);
-const maxBatch = Number(process.env.MAX_BATCH_SIZE ?? 250);
-const redis = createClient({ url: process.env.REDIS_URL });
+type Db = Pick<pg.Pool, 'connect' | 'query'>;
 
-app.disable('x-powered-by');
-app.use(express.json({ limit: '256kb', strict: true }));
+interface Membership {
+  tenantId: string;
+  role: Role;
+}
+
+interface AuthenticatedUser {
+  id: string;
+  email: string;
+  memberships: Membership[];
+}
+
+type AuthedRequest = Request & { user?: AuthenticatedUser };
+
+const uuidSchema = z.string().uuid();
+const tenantIdSchema = z.string().uuid();
+
+function getJwtSecret(): string {
+  const configured = process.env.JWT_SECRET;
+  if (configured) return configured;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_SECRET is required in production');
+  }
+  console.warn('WARNING: JWT_SECRET is not set; using an ephemeral development secret. Set JWT_SECRET for any shared environment.');
+  return randomBytes(32).toString('base64url');
+}
+
+async function audit(
+  client: pg.PoolClient,
+  event: { tenantId: string; actorId?: string | null; action: string; subjectType: string; subjectId: string; details?: Record<string, unknown> }
+): Promise<void> {
+  await client.query(
+    `INSERT INTO audit_events (tenant_id, actor_id, action, subject_type, subject_id, details)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [event.tenantId, event.actorId ?? null, event.action, event.subjectType, event.subjectId, JSON.stringify(event.details ?? {})]
+  );
+}
+
+function setTenant(client: pg.PoolClient, tenantId: string): Promise<unknown> {
+  return client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', tenantId]);
+}
+
+function asyncHandler(
+  fn: (req: AuthedRequest, res: Response) => Promise<void>
+): (req: Request, res: Response, next: NextFunction) => void {
+  return (req, res, next) => {
+    fn(req as AuthedRequest, res).catch(next);
+  };
+}
 
 const metric = z.object({
   name: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
@@ -20,95 +83,1634 @@ const metric = z.object({
   source: z.string().min(1).max(100).optional(),
   observedAt: z.string().datetime({ offset: true })
 });
-const batchSchema = z.object({
-  hostId: z.string().uuid(),
-  agentVersion: z.string().min(1).max(40),
-  sequence: z.number().int().nonnegative(),
-  batchId: z.string().uuid(),
-  metrics: z.array(metric).min(1).max(maxBatch)
-});
-
-function authorized(req: Request): boolean {
-  const configured = process.env.AGENT_TOKEN;
-  const supplied = req.header('authorization')?.replace(/^Bearer\s+/i, '');
-  if (!configured || !supplied) return false;
-  const expectedHash = createHash('sha256').update(configured).digest();
-  const suppliedHash = createHash('sha256').update(supplied).digest();
-  return timingSafeEqual(expectedHash, suppliedHash);
+function makeBatchSchema(maxBatch: number) {
+  return z.object({
+    hostId: z.string().uuid(),
+    agentVersion: z.string().min(1).max(40),
+    sequence: z.number().int().nonnegative(),
+    batchId: z.string().uuid(),
+    metrics: z.array(metric).min(1).max(maxBatch)
+  });
 }
 
-function requireAgent(req: Request, res: Response, next: NextFunction): void {
-  if (!authorized(req)) {
-    res.status(401).json({ error: 'unauthorized' });
-    return;
-  }
-  next();
-}
-
-app.get('/health', (_req, res) => res.json({ status: 'ok' }));
-app.get('/ready', async (_req, res) => {
-  try {
-    await pool.query('SELECT 1');
-    if (!redis.isReady) throw new Error('Redis is not ready');
-    res.json({ status: 'ready' });
-  } catch {
-    res.status(503).json({ status: 'not_ready' });
-  }
+const registerSchema = z.object({
+  email: z.string().email().max(254),
+  password: z.string().min(8).max(200),
+  tenantId: z.string().uuid().optional(),
+  tenantName: z.string().min(1).max(200).optional(),
+  role: z.enum(['tenant_admin', 'analyst', 'read_only_manager']).optional()
+});
+const loginSchema = z.object({
+  email: z.string().email().max(254),
+  password: z.string().min(1).max(200)
+});
+const refreshSchema = z.object({ refreshToken: z.string().min(1) });
+const enrollmentCreateSchema = z.object({
+  tenantId: tenantIdSchema,
+  hostId: uuidSchema
+});
+const enrollSchema = z.object({
+  enrollmentToken: z.string().min(1),
+  hostId: uuidSchema,
+  agentVersion: z.string().min(1).max(40).optional()
+});
+const tenantBodySchema = z.object({ tenantId: tenantIdSchema });
+const createUserSchema = z.object({
+  tenantId: tenantIdSchema,
+  email: z.string().email().max(254),
+  password: z.string().min(8).max(200),
+  role: z.enum(['tenant_admin', 'analyst', 'read_only_manager'])
 });
 
-app.post('/v1/telemetry', requireAgent, async (req, res) => {
-  const parsed = batchSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
-    return;
-  }
-  const batch = parsed.data;
-  const client = await pool.connect();
+// --- Issue #8: dashboard / incident workflow ---
+
+const policySchema = z.object({
+  name: z.string().min(1).max(200),
+  metric: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
+  warningThreshold: z.number().finite(),
+  criticalThreshold: z.number().finite(),
+  sustainedSeconds: z.number().int().min(0).max(86400).default(0),
+  hysteresis: z.number().finite().min(0).default(0),
+  enabled: z.boolean().default(true)
+});
+const policyPatchSchema = policySchema.partial();
+const assignSchema = z.object({ userId: uuidSchema });
+const noteSchema = z.object({ body: z.string().min(1).max(4000) });
+const severitySchema = z.object({ severity: z.enum(['warning', 'critical']) });
+
+function policyValid(p: {
+  warningThreshold: number;
+  criticalThreshold: number;
+  hysteresis: number;
+}): boolean {
+  return (
+    p.warningThreshold < p.criticalThreshold &&
+    p.hysteresis < p.criticalThreshold - p.warningThreshold
+  );
+}
+
+interface LatestMetric {
+  value: number;
+  observedAt: string;
+}
+interface FleetHost {
+  id: string;
+  name: string | null;
+  agentVersion: string;
+  lastSeenAt: string;
+  health: HealthState;
+  sensors: Record<string, boolean>;
+  latest: Record<string, LatestMetric>;
+}
+
+/** Fleet snapshot: one entry per host with latest values and health state. */
+async function fleetSnapshot(
+  db: Db,
+  tenantId: string,
+  now = new Date()
+): Promise<{ tenantId: string; generatedAt: string; counts: Record<string, number>; hosts: FleetHost[] }> {
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
-    const host = await client.query(
-      `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at)
-       VALUES ($1, '00000000-0000-4000-8000-000000000001', $2, now())
-       ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now()
-       RETURNING id`, [batch.hostId, batch.agentVersion]
+    await setTenant(client, tenantId);
+    const hosts = await client.query(
+      `SELECT id, name, agent_version AS "agentVersion", last_seen_at AS "lastSeenAt"
+       FROM hosts WHERE tenant_id = $1 ORDER BY last_seen_at DESC`,
+      [tenantId]
     );
-    if (host.rowCount !== 1) throw new Error('Host upsert failed');
-    const inserted = await client.query(
-      `INSERT INTO metric_batches (batch_id, host_id, sequence)
-       VALUES ($1, $2, $3) ON CONFLICT (batch_id) DO NOTHING RETURNING batch_id`,
-      [batch.batchId, batch.hostId, batch.sequence]
+    const windowStart = new Date(now.getTime() - SENSOR_WINDOW_MS);
+    const seen = await client.query(
+      `SELECT host_id AS "hostId", name FROM metric_samples
+       WHERE tenant_id = $1 AND observed_at >= $2 GROUP BY host_id, name`,
+      [tenantId, windowStart]
     );
-    if (inserted.rowCount) {
-      for (const sample of batch.metrics) {
-        await client.query(
-          `INSERT INTO metric_samples (tenant_id, host_id, batch_id, name, value, unit, source, observed_at)
-           VALUES ('00000000-0000-4000-8000-000000000001', $1, $2, $3, $4, $5, $6, $7)`,
-          [batch.hostId, batch.batchId, sample.name, sample.value, sample.unit, sample.source ?? null, sample.observedAt]
-        );
-      }
-    }
+    const latest = await client.query(
+      `SELECT DISTINCT ON (host_id, name) host_id AS "hostId", name, value, observed_at AS "observedAt"
+       FROM metric_samples WHERE tenant_id = $1 ORDER BY host_id, name, observed_at DESC`,
+      [tenantId]
+    );
     await client.query('COMMIT');
-    res.status(202).json({ accepted: true, duplicate: inserted.rowCount === 0 });
+
+    const seenByHost = new Map<string, Set<string>>();
+    for (const row of seen.rows as { hostId: string; name: string }[]) {
+      const set = seenByHost.get(row.hostId) ?? new Set<string>();
+      set.add(row.name);
+      seenByHost.set(row.hostId, set);
+    }
+    const latestByHost = new Map<string, { latest: Record<string, LatestMetric>; newest: Date | null }>();
+    for (const row of latest.rows as { hostId: string; name: string; value: number; observedAt: string }[]) {
+      const entry = latestByHost.get(row.hostId) ?? { latest: {}, newest: null };
+      entry.latest[row.name] = { value: row.value, observedAt: row.observedAt };
+      const at = new Date(row.observedAt);
+      if (!entry.newest || at > entry.newest) entry.newest = at;
+      latestByHost.set(row.hostId, entry);
+    }
+
+    const counts: Record<string, number> = { total: 0, healthy: 0, stale: 0, offline: 0, sensor_missing: 0 };
+    const out: FleetHost[] = [];
+    for (const h of hosts.rows as { id: string; name: string | null; agentVersion: string; lastSeenAt: string }[]) {
+      const sensors = seenByHost.get(h.id) ?? new Set<string>();
+      const latestEntry = latestByHost.get(h.id);
+      const health = healthState(
+        new Date(h.lastSeenAt),
+        latestEntry?.newest ?? null,
+        sensors.has('temperature_c'),
+        now
+      );
+      counts.total += 1;
+      counts[health] += 1;
+      out.push({
+        id: h.id,
+        name: h.name,
+        agentVersion: h.agentVersion,
+        lastSeenAt: new Date(h.lastSeenAt).toISOString(),
+        health,
+        sensors: {
+          temperature_c: sensors.has('temperature_c'),
+          cpu_percent: sensors.has('cpu_percent'),
+          memory_percent: sensors.has('memory_percent')
+        },
+        latest: latestEntry?.latest ?? {}
+      });
+    }
+    return { tenantId, generatedAt: now.toISOString(), counts, hosts: out };
   } catch (error) {
-    await client.query('ROLLBACK');
-    console.error('telemetry_ingest_failed', error);
-    res.status(500).json({ error: 'ingestion_failed' });
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
   } finally {
     client.release();
   }
-});
+}
 
-app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-  console.error('request_failed', err.message);
-  res.status(400).json({ error: 'invalid_request' });
-});
+export interface CreateAppOptions {
+  jwtSecret?: string;
+}
 
-async function start(): Promise<void> {
+export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}): express.Express {
+  const jwtSecret = options.jwtSecret ?? getJwtSecret();
+  const app = express();
+  const redis = createClient({ url: process.env.REDIS_URL });
+  const batchSchema = makeBatchSchema(Number(process.env.MAX_BATCH_SIZE ?? 250));
+
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '256kb', strict: true }));
+  app.set('redis', redis);
+
+  const devWarning = devSharedTokenWarning();
+  if (devWarning) console.warn(devWarning);
+
+  // --- User authentication ---
+
+  function parseBearer(req: Request): string | null {
+    return req.header('authorization')?.replace(/^Bearer\s+/i, '') ?? null;
+  }
+
+  async function loadUser(req: AuthedRequest): Promise<AuthenticatedUser | null> {
+    const token = parseBearer(req);
+    if (!token) return null;
+    const payload = verifyJwt(token, jwtSecret);
+    if (!payload) return null;
+    const client = await db.connect();
+    try {
+      const memberships = await client.query(
+        `SELECT tenant_id AS "tenantId", role FROM tenant_memberships WHERE user_id = $1`,
+        [payload.sub]
+      );
+      return {
+        id: payload.sub,
+        email: payload.email,
+        memberships: memberships.rows.map((r) => ({ tenantId: r.tenantId as string, role: r.role as Role }))
+      };
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Authenticate a JWT and attach req.user; 401 when missing/invalid. */
+  async function authenticateUser(req: AuthedRequest, res: Response): Promise<AuthenticatedUser | null> {
+    const user = await loadUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'unauthorized' });
+      return null;
+    }
+    req.user = user;
+    return user;
+  }
+
+  /**
+   * Require a membership for `tenantId` with at least `minRole`.
+   * 401 when unauthenticated, 403 when the tenant is not in the caller's
+   * memberships (cross-tenant access is audit-logged by the caller).
+   */
+  async function requireTenant(
+    req: AuthedRequest,
+    res: Response,
+    tenantId: string,
+    minRole: Role
+  ): Promise<AuthenticatedUser | null> {
+    const user = await authenticateUser(req, res);
+    if (!user) return null;
+    const membership = user.memberships.find((m) => m.tenantId === tenantId);
+    if (!membership || !hasRole(membership.role, minRole)) {
+      const client = await db.connect();
+      try {
+        // Audit only when the tenant exists (audit_events.tenant_id is a
+        // foreign key); a denial for an unknown tenant is still a 403.
+        const exists = await client.query('SELECT 1 FROM tenants WHERE id = $1', [tenantId]);
+        if (exists.rowCount) {
+          await audit(client, {
+            tenantId,
+            actorId: user.id,
+            action: 'access_denied',
+            subjectType: 'tenant',
+            subjectId: tenantId,
+            details: { requiredRole: minRole }
+          });
+        }
+      } finally {
+        client.release();
+      }
+      res.status(403).json({ error: 'forbidden' });
+      return null;
+    }
+    return user;
+  }
+
+  async function issueTokens(client: pg.PoolClient, userId: string, email: string) {
+    const accessToken = signJwt(userId, email, jwtSecret);
+    const refreshToken = randomToken();
+    const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000);
+    await client.query(
+      `INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)`,
+      [userId, sha256Hex(refreshToken), expiresAt]
+    );
+    return { accessToken, refreshToken, expiresIn: ACCESS_TOKEN_TTL_SECONDS };
+  }
+
+  // --- Health / readiness ---
+
+  app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+  app.get('/ready', async (_req, res) => {
+    try {
+      await db.query('SELECT 1');
+      if (!redis.isReady) throw new Error('Redis is not ready');
+      res.json({ status: 'ready' });
+    } catch {
+      res.status(503).json({ status: 'not_ready' });
+    }
+  });
+
+  // --- User auth endpoints ---
+
+  app.post(
+    '/v1/auth/register',
+    asyncHandler(async (req, res) => {
+      const parsed = registerSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
+        return;
+      }
+      const { email, password, tenantId, tenantName, role } = parsed.data;
+      const client = await db.connect();
+      try {
+        const userCount = await client.query('SELECT count(*)::int AS n FROM users');
+        if (userCount.rows[0].n === 0) {
+          // Bootstrap: the first user becomes tenant_admin of a new tenant.
+          await client.query('BEGIN');
+          const tenant = await client.query(
+            'INSERT INTO tenants (name) VALUES ($1) RETURNING id',
+            [tenantName ?? 'Default tenant']
+          );
+          const newTenantId = tenant.rows[0].id as string;
+          const user = await client.query(
+            'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
+            [email, hashPassword(password)]
+          );
+          await client.query(
+            'INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)',
+            [newTenantId, user.rows[0].id, 'tenant_admin']
+          );
+          const tokens = await issueTokens(client, user.rows[0].id as string, email);
+          await client.query('COMMIT');
+          res.status(201).json({
+            user: { id: user.rows[0].id, email: user.rows[0].email },
+            tenantId: newTenantId,
+            ...tokens
+          });
+          return;
+        }
+        // Registration is closed once users exist; a tenant_admin may add
+        // users to their own tenant instead.
+        if (!tenantId) {
+          res.status(403).json({ error: 'registration_closed' });
+          return;
+        }
+        const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+        if (!admin) return;
+        await client.query('BEGIN');
+        let user = await client.query('SELECT id, email FROM users WHERE email = $1', [email]);
+        if (user.rowCount === 0) {
+          user = await client.query(
+            'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
+            [email, hashPassword(password)]
+          );
+        }
+        const userId = user.rows[0].id as string;
+        await client.query(
+          `INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)
+           ON CONFLICT (tenant_id, user_id) DO NOTHING`,
+          [tenantId, userId, role ?? 'analyst']
+        );
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'user_created',
+          subjectType: 'user',
+          subjectId: userId,
+          details: { role: role ?? 'analyst' }
+        });
+        await client.query('COMMIT');
+        res.status(201).json({ user: { id: userId, email: user.rows[0].email }, tenantId });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/auth/login',
+    asyncHandler(async (req, res) => {
+      const parsed = loginSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
+        return;
+      }
+      const { email, password } = parsed.data;
+      const client = await db.connect();
+      try {
+        const found = await client.query('SELECT id, email, password_hash FROM users WHERE email = $1', [email]);
+        // Verify against a dummy hash when the user does not exist, so the
+        // timing does not reveal whether the email is registered.
+        const storedHash = found.rowCount
+          ? (found.rows[0].password_hash as string)
+          : hashPassword(randomToken());
+        if (!found.rowCount || !verifyPassword(password, storedHash)) {
+          res.status(401).json({ error: 'invalid_credentials' });
+          return;
+        }
+        const userId = found.rows[0].id as string;
+        await client.query('BEGIN');
+        const tokens = await issueTokens(client, userId, email);
+        const memberships = await client.query(
+          'SELECT tenant_id FROM tenant_memberships WHERE user_id = $1 LIMIT 1',
+          [userId]
+        );
+        if (memberships.rowCount) {
+          await audit(client, {
+            tenantId: memberships.rows[0].tenant_id as string,
+            actorId: userId,
+            action: 'login',
+            subjectType: 'user',
+            subjectId: userId
+          });
+        }
+        await client.query('COMMIT');
+        res.json({ user: { id: userId, email }, ...tokens });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/auth/refresh',
+    asyncHandler(async (req, res) => {
+      const parsed = refreshSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
+        return;
+      }
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await client.query(
+          `SELECT id, user_id AS "userId", expires_at AS "expiresAt", revoked_at AS "revokedAt"
+           FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE`,
+          [sha256Hex(parsed.data.refreshToken)]
+        );
+        if (
+          !found.rowCount ||
+          found.rows[0].revokedAt ||
+          new Date(found.rows[0].expiresAt as string) <= new Date()
+        ) {
+          await client.query('ROLLBACK');
+          res.status(401).json({ error: 'invalid_refresh_token' });
+          return;
+        }
+        await client.query('UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1', [found.rows[0].id]);
+        const user = await client.query('SELECT id, email FROM users WHERE id = $1', [found.rows[0].userId]);
+        const tokens = await issueTokens(client, user.rows[0].id as string, user.rows[0].email as string);
+        await client.query('COMMIT');
+        res.json({ user: { id: user.rows[0].id, email: user.rows[0].email }, ...tokens });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/auth/logout',
+    asyncHandler(async (req, res) => {
+      const parsed = refreshSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
+        return;
+      }
+      await db.query('UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL', [
+        sha256Hex(parsed.data.refreshToken)
+      ]);
+      res.json({ revoked: true });
+    })
+  );
+
+  // --- Admin: users, enrollments, agent credentials ---
+
+  app.post(
+    '/v1/admin/users',
+    asyncHandler(async (req, res) => {
+      const parsed = createUserSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
+        return;
+      }
+      const { tenantId, email, password, role } = parsed.data;
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        let user = await client.query('SELECT id, email FROM users WHERE email = $1', [email]);
+        if (user.rowCount === 0) {
+          user = await client.query(
+            'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
+            [email, hashPassword(password)]
+          );
+        }
+        const userId = user.rows[0].id as string;
+        await client.query(
+          `INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)
+           ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
+          [tenantId, userId, role]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'user_created',
+          subjectType: 'user',
+          subjectId: userId,
+          details: { role }
+        });
+        await client.query('COMMIT');
+        res.status(201).json({ user: { id: userId, email: user.rows[0].email }, tenantId, role });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/admin/enrollments',
+    asyncHandler(async (req, res) => {
+      const parsed = enrollmentCreateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
+        return;
+      }
+      const { tenantId, hostId } = parsed.data;
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const token = randomToken();
+      const expiresAt = new Date(Date.now() + ENROLLMENT_TOKEN_TTL_SECONDS * 1000);
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const created = await client.query(
+          `INSERT INTO enrollment_tokens (tenant_id, host_id, token_hash, expires_at, created_by)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [tenantId, hostId, sha256Hex(token), expiresAt, admin.id]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'enrollment_created',
+          subjectType: 'enrollment',
+          subjectId: created.rows[0].id as string,
+          details: { hostId }
+        });
+        await client.query('COMMIT');
+        // The token is returned once only; only its hash is stored.
+        res.status(201).json({
+          enrollmentId: created.rows[0].id,
+          tenantId,
+          hostId,
+          enrollmentToken: token,
+          expiresAt: expiresAt.toISOString()
+        });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/agents/enroll',
+    asyncHandler(async (req, res) => {
+      const parsed = enrollSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
+        return;
+      }
+      const { enrollmentToken, hostId, agentVersion } = parsed.data;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await client.query(
+          `SELECT id, tenant_id AS "tenantId", host_id AS "hostId", expires_at AS "expiresAt", used_at AS "usedAt"
+           FROM enrollment_tokens WHERE token_hash = $1 FOR UPDATE`,
+          [sha256Hex(enrollmentToken)]
+        );
+        if (!found.rowCount) {
+          await client.query('ROLLBACK');
+          res.status(401).json({ error: 'invalid_enrollment' });
+          return;
+        }
+        const enrollment = found.rows[0];
+        if (enrollment.usedAt) {
+          await client.query('ROLLBACK');
+          res.status(401).json({ error: 'enrollment_already_used' });
+          return;
+        }
+        if (new Date(enrollment.expiresAt as string) <= new Date()) {
+          await client.query('ROLLBACK');
+          res.status(401).json({ error: 'enrollment_expired' });
+          return;
+        }
+        if (enrollment.hostId && enrollment.hostId !== hostId) {
+          await audit(client, {
+            tenantId: enrollment.tenantId as string,
+            action: 'enrollment_host_mismatch',
+            subjectType: 'enrollment',
+            subjectId: enrollment.id as string,
+            details: { hostId }
+          });
+          await client.query('ROLLBACK');
+          res.status(403).json({ error: 'enrollment_host_mismatch' });
+          return;
+        }
+        // Mark used atomically; a concurrent replay loses the race here.
+        const marked = await client.query(
+          'UPDATE enrollment_tokens SET used_at = now() WHERE id = $1 AND used_at IS NULL RETURNING id',
+          [enrollment.id]
+        );
+        if (marked.rowCount === 0) {
+          await client.query('ROLLBACK');
+          res.status(401).json({ error: 'enrollment_already_used' });
+          return;
+        }
+        const tenantId = enrollment.tenantId as string;
+        await setTenant(client, tenantId);
+        await client.query(
+          `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at)
+           VALUES ($1, $2, $3, now())
+           ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now()`,
+          [hostId, tenantId, agentVersion ?? 'unknown']
+        );
+        // One active credential per host: revoke any previous one first.
+        await client.query(
+          'UPDATE agent_credentials SET revoked_at = now() WHERE host_id = $1 AND revoked_at IS NULL',
+          [hostId]
+        );
+        const credential = randomToken();
+        await client.query(
+          `INSERT INTO agent_credentials (tenant_id, host_id, credential_hash) VALUES ($1, $2, $3)`,
+          [tenantId, hostId, sha256Hex(credential)]
+        );
+        await audit(client, {
+          tenantId,
+          action: 'enrollment_used',
+          subjectType: 'host',
+          subjectId: hostId,
+          details: { enrollmentId: enrollment.id as string }
+        });
+        await client.query('COMMIT');
+        // The credential is returned once only; only its hash is stored.
+        res.status(201).json({ credential, hostId, tenantId });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/admin/agents/:hostId/rotate',
+    asyncHandler(async (req, res) => {
+      const parsed = tenantBodySchema.safeParse(req.body);
+      const hostId = uuidSchema.safeParse(req.params.hostId);
+      if (!parsed.success || !hostId.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const tenantId = parsed.data.tenantId;
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const host = await client.query('SELECT id FROM hosts WHERE id = $1 AND tenant_id = $2', [
+          hostId.data,
+          tenantId
+        ]);
+        if (host.rowCount === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'host_not_found' });
+          return;
+        }
+        const old = await client.query(
+          `UPDATE agent_credentials SET revoked_at = now()
+           WHERE host_id = $1 AND tenant_id = $2 AND revoked_at IS NULL RETURNING id`,
+          [hostId.data, tenantId]
+        );
+        const credential = randomToken();
+        await client.query(
+          `INSERT INTO agent_credentials (tenant_id, host_id, credential_hash, rotated_from)
+           VALUES ($1, $2, $3, $4)`,
+          [tenantId, hostId.data, sha256Hex(credential), old.rows[0]?.id ?? null]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'credential_rotated',
+          subjectType: 'host',
+          subjectId: hostId.data,
+          details: { rotatedFrom: old.rows[0]?.id ?? null }
+        });
+        await client.query('COMMIT');
+        res.status(201).json({ credential, hostId: hostId.data, tenantId });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/admin/agents/:hostId/revoke',
+    asyncHandler(async (req, res) => {
+      const parsed = tenantBodySchema.safeParse(req.body);
+      const hostId = uuidSchema.safeParse(req.params.hostId);
+      if (!parsed.success || !hostId.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const tenantId = parsed.data.tenantId;
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const revoked = await client.query(
+          `UPDATE agent_credentials SET revoked_at = now()
+           WHERE host_id = $1 AND tenant_id = $2 AND revoked_at IS NULL RETURNING id`,
+          [hostId.data, tenantId]
+        );
+        if (revoked.rowCount === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'no_active_credential' });
+          return;
+        }
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'credential_revoked',
+          subjectType: 'host',
+          subjectId: hostId.data
+        });
+        await client.query('COMMIT');
+        res.json({ revoked: true, hostId: hostId.data, tenantId });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  // --- Tenant-scoped reads (RBAC) ---
+
+  app.get(
+    '/v1/tenants/:tenantId/hosts',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantIdSchema.safeParse(req.params.tenantId);
+      if (!tenantId.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId.data, 'read_only_manager');
+      if (!user) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId.data);
+        const hosts = await client.query(
+          `SELECT id, tenant_id AS "tenantId", name, agent_version AS "agentVersion", last_seen_at AS "lastSeenAt"
+           FROM hosts WHERE tenant_id = $1 ORDER BY last_seen_at DESC`,
+          [tenantId.data]
+        );
+        await client.query('COMMIT');
+        res.json({ hosts: hosts.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  // --- Issue #8: dashboard / incident workflow ---
+
+  function tenantParam(req: Request, res: Response): string | null {
+    const parsed = tenantIdSchema.safeParse(req.params.tenantId);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'invalid_payload' });
+      return null;
+    }
+    return parsed.data;
+  }
+
+  app.get(
+    '/v1/tenants/:tenantId/fleet',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      res.json(await fleetSnapshot(db, tenantId));
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/fleet/export',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const snapshot = await fleetSnapshot(db, tenantId);
+      const esc = (v: string | number | null | undefined): string => {
+        const s = v === null || v === undefined ? '' : String(v);
+        return `"${s.replace(/"/g, '""')}"`;
+      };
+      const lines = [
+        'host_id,name,agent_version,last_seen_at,health,temperature_c,cpu_percent,memory_percent'
+      ];
+      for (const h of snapshot.hosts) {
+        lines.push(
+          [
+            esc(h.id),
+            esc(h.name),
+            esc(h.agentVersion),
+            esc(h.lastSeenAt),
+            esc(h.health),
+            esc(h.latest.temperature_c?.value),
+            esc(h.latest.cpu_percent?.value),
+            esc(h.latest.memory_percent?.value)
+          ].join(',')
+        );
+      }
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="servitor-fleet.csv"');
+      res.send(lines.join('\n') + '\n');
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/fleet/stream',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      // Live subscription: auth is enforced before streaming starts.
+      // Snapshot poll (5 s), not a push feed — see the issue #8 design doc.
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive'
+      });
+      let closed = false;
+      const push = async (): Promise<void> => {
+        if (closed) return;
+        try {
+          const snapshot = await fleetSnapshot(db, tenantId);
+          res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+        } catch {
+          // A failed snapshot must not kill the stream; the next tick retries.
+        }
+      };
+      await push();
+      const timer = setInterval(() => void push(), 5000);
+      req.on('close', () => {
+        closed = true;
+        clearInterval(timer);
+      });
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/hosts/:hostId',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const hostId = uuidSchema.safeParse(req.params.hostId);
+      if (!hostId.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const snapshot = await fleetSnapshot(db, tenantId);
+      const host = snapshot.hosts.find((h) => h.id === hostId.data);
+      if (!host) {
+        res.status(404).json({ error: 'host_not_found' });
+        return;
+      }
+      const metric = req.query.metric ? z.enum(['temperature_c', 'cpu_percent', 'memory_percent']).safeParse(req.query.metric) : null;
+      if (req.query.metric && (!metric || !metric.success)) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const limit = Math.min(Math.max(Number(req.query.limit ?? 100) || 100, 1), 1000);
+      const from = typeof req.query.from === 'string' ? new Date(req.query.from) : null;
+      const to = typeof req.query.to === 'string' ? new Date(req.query.to) : null;
+      if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime()))) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const params: unknown[] = [tenantId, hostId.data];
+        let where = 'tenant_id = $1 AND host_id = $2';
+        if (metric?.success) {
+          params.push(metric.data);
+          where += ` AND name = $${params.length}`;
+        }
+        if (from) {
+          params.push(from);
+          where += ` AND observed_at >= $${params.length}`;
+        }
+        if (to) {
+          params.push(to);
+          where += ` AND observed_at <= $${params.length}`;
+        }
+        params.push(limit);
+        const history = await client.query(
+          `SELECT name, value, unit, source, observed_at AS "observedAt"
+           FROM metric_samples WHERE ${where} ORDER BY observed_at DESC LIMIT $${params.length}`,
+          params
+        );
+        await client.query('COMMIT');
+        res.json({ host, history: history.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/policies',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const policies = await client.query(
+          `SELECT id, tenant_id AS "tenantId", name, metric,
+                  warning_threshold AS "warningThreshold", critical_threshold AS "criticalThreshold",
+                  sustained_seconds AS "sustainedSeconds", hysteresis, enabled, version,
+                  created_at AS "createdAt", updated_at AS "updatedAt"
+           FROM alert_policies WHERE tenant_id = $1 ORDER BY created_at`,
+          [tenantId]
+        );
+        await client.query('COMMIT');
+        res.json({ policies: policies.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/policies',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const parsed = policySchema.safeParse(req.body);
+      if (!parsed.success || !policyValid(parsed.data)) {
+        res.status(400).json({ error: 'invalid_policy', details: parsed.success ? undefined : parsed.error.flatten() });
+        return;
+      }
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const p = parsed.data;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const created = await client.query(
+          `INSERT INTO alert_policies
+             (tenant_id, name, metric, warning_threshold, critical_threshold, sustained_seconds, hysteresis, enabled, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           RETURNING id, version`,
+          [tenantId, p.name, p.metric, p.warningThreshold, p.criticalThreshold, p.sustainedSeconds, p.hysteresis, p.enabled, admin.id]
+        );
+        const policyId = created.rows[0].id as string;
+        await client.query(
+          `INSERT INTO alert_policy_versions
+             (policy_id, tenant_id, version, name, metric, warning_threshold, critical_threshold, sustained_seconds, hysteresis, enabled, changed_by)
+           VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [policyId, tenantId, p.name, p.metric, p.warningThreshold, p.criticalThreshold, p.sustainedSeconds, p.hysteresis, p.enabled, admin.id]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'policy_created',
+          subjectType: 'policy',
+          subjectId: policyId,
+          details: { name: p.name, metric: p.metric, version: 1 }
+        });
+        await client.query('COMMIT');
+        res.status(201).json({
+          policy: { id: policyId, tenantId, ...p, version: 1 }
+        });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.patch(
+    '/v1/tenants/:tenantId/policies/:policyId',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const policyId = uuidSchema.safeParse(req.params.policyId);
+      const parsed = policyPatchSchema.safeParse(req.body);
+      if (!tenantId || !policyId.success || !parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const current = await client.query(
+          `SELECT id, name, metric, warning_threshold AS "warningThreshold",
+                  critical_threshold AS "criticalThreshold", sustained_seconds AS "sustainedSeconds",
+                  hysteresis, enabled, version
+           FROM alert_policies WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
+          [policyId.data, tenantId]
+        );
+        if (current.rowCount === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'policy_not_found' });
+          return;
+        }
+        const merged = { ...current.rows[0], ...parsed.data };
+        if (!policyValid(merged as { warningThreshold: number; criticalThreshold: number; hysteresis: number })) {
+          await client.query('ROLLBACK');
+          res.status(400).json({ error: 'invalid_policy' });
+          return;
+        }
+        const newVersion = (current.rows[0].version as number) + 1;
+        await client.query(
+          `UPDATE alert_policies SET name = $2, metric = $3, warning_threshold = $4,
+                  critical_threshold = $5, sustained_seconds = $6, hysteresis = $7,
+                  enabled = $8, version = $9, updated_at = now()
+           WHERE id = $1`,
+          [
+            policyId.data,
+            merged.name,
+            merged.metric,
+            merged.warningThreshold,
+            merged.criticalThreshold,
+            merged.sustainedSeconds,
+            merged.hysteresis,
+            merged.enabled,
+            newVersion
+          ]
+        );
+        await client.query(
+          `INSERT INTO alert_policy_versions
+             (policy_id, tenant_id, version, name, metric, warning_threshold, critical_threshold, sustained_seconds, hysteresis, enabled, changed_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          [
+            policyId.data,
+            tenantId,
+            newVersion,
+            merged.name,
+            merged.metric,
+            merged.warningThreshold,
+            merged.criticalThreshold,
+            merged.sustainedSeconds,
+            merged.hysteresis,
+            merged.enabled,
+            admin.id
+          ]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'policy_updated',
+          subjectType: 'policy',
+          subjectId: policyId.data,
+          details: { version: newVersion }
+        });
+        await client.query('COMMIT');
+        res.json({
+          policy: {
+            id: policyId.data,
+            tenantId,
+            name: merged.name,
+            metric: merged.metric,
+            warningThreshold: merged.warningThreshold,
+            criticalThreshold: merged.criticalThreshold,
+            sustainedSeconds: merged.sustainedSeconds,
+            hysteresis: merged.hysteresis,
+            enabled: merged.enabled,
+            version: newVersion
+          }
+        });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/evaluate',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'analyst');
+      if (!user) return;
+      const result = await evaluateTenant(db, tenantId);
+      res.json(result);
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/incidents',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const status = typeof req.query.status === 'string' ? req.query.status : null;
+      const severity = typeof req.query.severity === 'string' ? req.query.severity : null;
+      const hostId = typeof req.query.hostId === 'string' ? req.query.hostId : null;
+      if (
+        (status && !['open', 'in_progress', 'resolved'].includes(status)) ||
+        (severity && !['warning', 'critical'].includes(severity)) ||
+        (hostId && !uuidSchema.safeParse(hostId).success)
+      ) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const params: unknown[] = [tenantId];
+        let where = 'tenant_id = $1';
+        if (status) {
+          params.push(status);
+          where += ` AND status = $${params.length}`;
+        }
+        if (severity) {
+          params.push(severity);
+          where += ` AND severity = $${params.length}`;
+        }
+        if (hostId) {
+          params.push(hostId);
+          where += ` AND host_id = $${params.length}`;
+        }
+        const incidents = await client.query(
+          `SELECT id, tenant_id AS "tenantId", host_id AS "hostId", rule_key AS "ruleKey",
+                  severity, status, policy_id AS "policyId", policy_version AS "policyVersion",
+                  metric, current_value AS "currentValue",
+                  acknowledged_by AS "acknowledgedBy", acknowledged_at AS "acknowledgedAt",
+                  assigned_to AS "assignedTo", opened_at AS "openedAt", resolved_at AS "resolvedAt"
+           FROM incidents WHERE ${where} ORDER BY opened_at DESC LIMIT 200`,
+          params
+        );
+        await client.query('COMMIT');
+        res.json({ incidents: incidents.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/incidents/:incidentId',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const incidentId = uuidSchema.safeParse(req.params.incidentId);
+      if (!incidentId.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const incident = await client.query(
+          `SELECT id, tenant_id AS "tenantId", host_id AS "hostId", rule_key AS "ruleKey",
+                  severity, status, policy_id AS "policyId", policy_version AS "policyVersion",
+                  metric, current_value AS "currentValue",
+                  acknowledged_by AS "acknowledgedBy", acknowledged_at AS "acknowledgedAt",
+                  assigned_to AS "assignedTo", opened_at AS "openedAt", resolved_at AS "resolvedAt"
+           FROM incidents WHERE id = $1 AND tenant_id = $2`,
+          [incidentId.data, tenantId]
+        );
+        if (incident.rowCount === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'incident_not_found' });
+          return;
+        }
+        const notes = await client.query(
+          `SELECT id, author_id AS "authorId", body, created_at AS "createdAt"
+           FROM incident_notes WHERE incident_id = $1 ORDER BY created_at`,
+          [incidentId.data]
+        );
+        const events = await client.query(
+          `SELECT id, actor_id AS "actorId", event_type AS "eventType",
+                  from_value AS "fromValue", to_value AS "toValue", created_at AS "createdAt"
+           FROM incident_events WHERE incident_id = $1 ORDER BY created_at`,
+          [incidentId.data]
+        );
+        await client.query('COMMIT');
+        res.json({ incident: incident.rows[0], notes: notes.rows, events: events.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  /** Load an open/in-progress incident of this tenant, or send 404. */
+  async function loadOpenIncident(
+    client: pg.PoolClient,
+    tenantId: string,
+    incidentId: string,
+    res: Response
+  ): Promise<{ id: string; status: string; severity: string } | null> {
+    const found = await client.query(
+      `SELECT id, status, severity FROM incidents WHERE id = $1 AND tenant_id = $2`,
+      [incidentId, tenantId]
+    );
+    if (found.rowCount === 0) {
+      res.status(404).json({ error: 'incident_not_found' });
+      return null;
+    }
+    return found.rows[0] as { id: string; status: string; severity: string };
+  }
+
+  async function incidentAction(
+    req: AuthedRequest,
+    res: Response,
+    run: (client: pg.PoolClient, incident: { id: string; status: string; severity: string }) => Promise<void>
+  ): Promise<void> {
+    const tenantId = tenantParam(req, res);
+    if (!tenantId) return;
+    const incidentId = uuidSchema.safeParse(req.params.incidentId);
+    if (!incidentId.success) {
+      res.status(400).json({ error: 'invalid_payload' });
+      return;
+    }
+    const user = await requireTenant(req, res, tenantId, 'analyst');
+    if (!user) return;
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+      await setTenant(client, tenantId);
+      const incident = await loadOpenIncident(client, tenantId, incidentId.data, res);
+      if (!incident) {
+        await client.query('ROLLBACK');
+        return;
+      }
+      await run(client, incident);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/acknowledge',
+    asyncHandler(async (req, res) => {
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        await client.query(
+          `UPDATE incidents SET acknowledged_by = $2, acknowledged_at = now() WHERE id = $1`,
+          [incident.id, user.id]
+        );
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type) VALUES ($1, $2, $3, 'acknowledged')`,
+          [incident.id, req.params.tenantId, user.id]
+        );
+        const tenantId = req.params.tenantId as string;
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_acknowledged',
+          subjectType: 'incident',
+          subjectId: incident.id
+        });
+        done = true;
+      });
+      if (done) res.json({ acknowledged: true });
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/assign',
+    asyncHandler(async (req, res) => {
+      const parsed = assignSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        const tenantId = req.params.tenantId as string;
+        const member = await client.query(
+          'SELECT 1 FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2',
+          [tenantId, parsed.data.userId]
+        );
+        if (member.rowCount === 0) {
+          res.status(400).json({ error: 'assignee_not_member' });
+          return;
+        }
+        await client.query(
+          `UPDATE incidents SET assigned_to = $2, status = 'in_progress' WHERE id = $1`,
+          [incident.id, parsed.data.userId]
+        );
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type, to_value) VALUES ($1, $2, $3, 'assigned', $4)`,
+          [incident.id, tenantId, user.id, parsed.data.userId]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_assigned',
+          subjectType: 'incident',
+          subjectId: incident.id,
+          details: { assignedTo: parsed.data.userId }
+        });
+        done = true;
+      });
+      if (done) res.json({ assigned: true });
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/notes',
+    asyncHandler(async (req, res) => {
+      const parsed = noteSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        const tenantId = req.params.tenantId as string;
+        const note = await client.query(
+          `INSERT INTO incident_notes (incident_id, tenant_id, author_id, body)
+           VALUES ($1, $2, $3, $4) RETURNING id, body, created_at AS "createdAt"`,
+          [incident.id, tenantId, user.id, parsed.data.body]
+        );
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type) VALUES ($1, $2, $3, 'note_added')`,
+          [incident.id, tenantId, user.id]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_note_added',
+          subjectType: 'incident',
+          subjectId: incident.id,
+          details: { noteId: note.rows[0].id }
+        });
+        done = true;
+        res.status(201).json({ note: note.rows[0] });
+      });
+      void done;
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/severity',
+    asyncHandler(async (req, res) => {
+      const parsed = severitySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        const tenantId = req.params.tenantId as string;
+        await client.query(`UPDATE incidents SET severity = $2 WHERE id = $1`, [
+          incident.id,
+          parsed.data.severity
+        ]);
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type, from_value, to_value)
+           VALUES ($1, $2, $3, 'severity_changed', $4, $5)`,
+          [incident.id, tenantId, user.id, incident.severity, parsed.data.severity]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_severity_changed',
+          subjectType: 'incident',
+          subjectId: incident.id,
+          details: { from: incident.severity, to: parsed.data.severity }
+        });
+        done = true;
+      });
+      if (done) res.json({ severity: parsed.data.severity });
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/incidents/:incidentId/resolve',
+    asyncHandler(async (req, res) => {
+      let done = false;
+      await incidentAction(req, res, async (client, incident) => {
+        if (incident.status === 'resolved') {
+          res.status(400).json({ error: 'invalid_state' });
+          return;
+        }
+        const user = (req as AuthedRequest).user as AuthenticatedUser;
+        const tenantId = req.params.tenantId as string;
+        await client.query(
+          `UPDATE incidents SET status = 'resolved', resolved_at = now() WHERE id = $1`,
+          [incident.id]
+        );
+        await client.query(
+          `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type, from_value, to_value)
+           VALUES ($1, $2, $3, 'resolved', $4, 'resolved')`,
+          [incident.id, tenantId, user.id, incident.status]
+        );
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'incident_resolved',
+          subjectType: 'incident',
+          subjectId: incident.id
+        });
+        done = true;
+      });
+      if (done) res.json({ resolved: true });
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/audit',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const limit = Math.min(Math.max(Number(req.query.limit ?? 100) || 100, 1), 500);
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const events = await client.query(
+          `SELECT id, tenant_id AS "tenantId", actor_id AS "actorId", action,
+                  subject_type AS "subjectType", subject_id AS "subjectId",
+                  details, created_at AS "createdAt"
+           FROM audit_events WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2`,
+          [tenantId, limit]
+        );
+        await client.query('COMMIT');
+        res.json({ events: events.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  // --- Telemetry (per-agent credential; dev shared token only in dev) ---
+
+  function devSharedTokenMatches(req: Request): boolean {
+    if (!devSharedTokenAllowed()) return false;
+    const configured = process.env.AGENT_TOKEN;
+    const supplied = parseBearer(req);
+    if (!configured || !supplied) return false;
+    const expectedHash = createHash('sha256').update(configured).digest();
+    const suppliedHash = createHash('sha256').update(supplied).digest();
+    return timingSafeEqual(expectedHash, suppliedHash);
+  }
+
+  app.post(
+    '/v1/telemetry',
+    asyncHandler(async (req, res) => {
+      const parsed = batchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
+        return;
+      }
+      const batch = parsed.data;
+      const client = await db.connect();
+      try {
+        // Authenticate before writing anything.
+        let tenantId: string;
+        let isDev = false;
+        const bearer = parseBearer(req);
+        if (!bearer) {
+          res.status(401).json({ error: 'unauthorized' });
+          return;
+        }
+        const credential = await client.query(
+          `SELECT id, tenant_id AS "tenantId", host_id AS "hostId", expires_at AS "expiresAt", revoked_at AS "revokedAt"
+           FROM agent_credentials WHERE credential_hash = $1`,
+          [sha256Hex(bearer)]
+        );
+        if (credential.rowCount) {
+          const row = credential.rows[0];
+          if (row.revokedAt || (row.expiresAt && new Date(row.expiresAt as string) <= new Date())) {
+            res.status(401).json({ error: 'credential_revoked' });
+            return;
+          }
+          if (row.hostId !== batch.hostId) {
+            res.status(403).json({ error: 'host_mismatch' });
+            return;
+          }
+          tenantId = row.tenantId as string;
+          await client.query('UPDATE agent_credentials SET last_used_at = now() WHERE id = $1', [row.id]);
+        } else if (devSharedTokenMatches(req)) {
+          // Isolated dev path only: fixed local-development tenant.
+          isDev = true;
+          tenantId = LOCAL_DEV_TENANT_ID;
+        } else {
+          res.status(401).json({ error: 'unauthorized' });
+          return;
+        }
+        void isDev;
+
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const host = await client.query(
+          `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at)
+           VALUES ($1, $2, $3, now())
+           ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now()
+           RETURNING id`,
+          [batch.hostId, tenantId, batch.agentVersion]
+        );
+        if (host.rowCount !== 1) throw new Error('Host upsert failed');
+        const inserted = await client.query(
+          `INSERT INTO metric_batches (batch_id, host_id, sequence)
+           VALUES ($1, $2, $3) ON CONFLICT (batch_id) DO NOTHING RETURNING batch_id`,
+          [batch.batchId, batch.hostId, batch.sequence]
+        );
+        if (inserted.rowCount) {
+          for (const sample of batch.metrics) {
+            await client.query(
+              `INSERT INTO metric_samples (tenant_id, host_id, batch_id, name, value, unit, source, observed_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+              [tenantId, batch.hostId, batch.batchId, sample.name, sample.value, sample.unit, sample.source ?? null, sample.observedAt]
+            );
+          }
+        }
+        await client.query('COMMIT');
+        // Evaluate alert policies asynchronously: never fail the 202.
+        void evaluateTenant(db, tenantId).catch((error: unknown) =>
+          console.error('evaluation_failed', error)
+        );
+        res.status(202).json({ accepted: true, duplicate: inserted.rowCount === 0 });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        console.error('telemetry_ingest_failed', error);
+        res.status(500).json({ error: 'ingestion_failed' });
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('request_failed', err.message);
+    res.status(400).json({ error: 'invalid_request' });
+  });
+
+  return app;
+}
+
+export async function start(): Promise<void> {
+  const app = createApp();
+  const redis = app.get('redis') as ReturnType<typeof createClient>;
+  const port = Number(process.env.PORT ?? 8080);
   await redis.connect();
   app.listen(port, () => console.log(`Servitor API listening on ${port}`));
 }
 
-start().catch((error) => {
-  console.error('startup_failed', error);
-  process.exit(1);
-});
+const isMain =
+  process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.js') || false;
+if (isMain) {
+  start().catch((error) => {
+    console.error('startup_failed', error);
+    process.exit(1);
+  });
+}
