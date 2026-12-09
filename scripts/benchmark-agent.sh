@@ -160,7 +160,7 @@ for sensor in /sys/class/hwmon/hwmon*/temp*_input /sys/class/thermal/thermal_zon
   fi
 done
 printf 'temperature_sensors=%s\n' "$sensor_count"
-printf 'agent_commit=%s\n' "$(git -C "$repo_root" rev-parse --short HEAD)"
+printf 'agent_commit=%s\n' "$(git -C "$repo_root" rev-parse HEAD)"
 printf 'go_version=%s\n' "$(go version)"
 printf 'interval=%s\n' "$interval"
 printf 'warmup_seconds=%s\n' "$warmup_seconds"

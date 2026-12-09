@@ -1,0 +1,74 @@
+name: Release agent
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 1.22.x
+          cache-dependency-path: agent/go.mod
+      - name: Build reproducible Linux package
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$GITHUB_SHA")"
+          export SOURCE_DATE_EPOCH
+          export CGO_ENABLED=0 GOOS=linux
+          package="servitor-agent-${VERSION}-linux-${GOARCH}.tar.gz"
+          mkdir -p dist
+          printf '%s\n' "$VERSION" > dist/VERSION
+          (cd agent && go build -trimpath -buildvcs=false \
+            -ldflags "-s -w -X github.com/servitor/agent/cmd/servitor-agent.version=${VERSION}" \
+            -o ../dist/servitor-agent ./cmd/servitor-agent)
+          touch -d "@${SOURCE_DATE_EPOCH}" dist/VERSION dist/servitor-agent
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C dist -cf - VERSION servitor-agent | gzip -n > "dist/${package}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-${{ matrix.goarch }}
+          path: dist/servitor-agent-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: agent-*
+          merge-multiple: true
+      - name: Create checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum servitor-agent-*.tar.gz > SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/servitor-agent-*.tar.gz
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: gh release create "$VERSION" dist/* --generate-notes

@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: servitor_test
+          POSTGRES_USER: servitor
+          POSTGRES_PASSWORD: servitor-local-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U servitor -d servitor_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://servitor:servitor-local-only@localhost:5432/servitor_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: services/api/package-lock.json
+      - run: npm ci
+        working-directory: services/api
+      - run: npm run typecheck
+        working-directory: services/api
+      - run: npm run build
+        working-directory: services/api
+      - run: npm test
+        working-directory: services/api
+
+  agent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 1.22.x
+          cache-dependency-path: agent/go.mod
+      - name: Check Go formatting
+        run: test -z "$(gofmt -l $(find . -name '*.go' -print))"
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Build Linux release targets
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o /tmp/servitor-agent-amd64 ./cmd/servitor-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -o /tmp/servitor-agent-arm64 ./cmd/servitor-agent
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan tracked source for secrets
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.25.0 dir --redact=100 --exit-code 1 /repo
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: services/api/package-lock.json
+      - run: npm ci
+        working-directory: services/api
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+        working-directory: services/api
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 1.22.x
+          cache-dependency-path: agent/go.mod
+      - name: Scan Go dependencies and standard library
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          govulncheck ./...
+        working-directory: agent
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high

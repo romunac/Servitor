@@ -74,7 +74,15 @@ The agent stores the returned per-agent credential in `./data/agent-credential` 
 - [Local PostgreSQL and Redis services](deploy/compose.yaml)
 - [PostgreSQL backup, restore, and verification procedure](docs/postgres-backup-restore.md)
 - [Agent benchmark baseline and measurement procedure](docs/agent-benchmark-baseline.md)
+- [Supported host and sensor matrix](docs/supported-hosts.md)
+- [Agent release, install, update, and rollback](docs/agent-release.md)
 - The original [Ubuntu Server project PDF](Projeto%20Ubuntu%20Server.pdf) is retained as historical source material; the Servitor blueprint is the current product direction.
+
+## CI and release evidence
+
+GitHub Actions is configured to run the API typecheck/build and PostgreSQL-backed test suite, Go formatting/vet/tests, and Linux amd64/arm64 builds on pull requests and pushes to `main`. Dependency review, npm audit, Go vulnerability checks, and source secret scanning are included. Local equivalents are the commands in `services/api/package.json` and, from `agent`, `gofmt -w cmd/servitor-agent/*.go internal/collect/*.go`, `go vet ./...`, and `go test ./...`. The first workflow result is pending.
+
+Pushing a `v*` tag builds versioned Linux agent packages, checksums, and provenance attestations. The supported-host matrix distinguishes CI build evidence from physical-host validation. No representative hardware benchmark or provider-delivered alert evidence is currently recorded; an API integration test covers telemetry-to-incident processing and asserts notification attempts remain `skipped` until a delivery channel is implemented.
 
 ## Validation status
 

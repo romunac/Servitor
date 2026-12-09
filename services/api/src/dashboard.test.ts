@@ -373,6 +373,61 @@ test('notification intents are deduped and attempts recorded', async () => {
   assert.equal(again.rows[0].n, 2);
 });
 
+test('telemetry ingestion evaluates policy and records the notification outcome', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  await makePolicy(tenantId, adminToken, { sustainedSeconds: 0 });
+
+  const hostId = randomUUID();
+  const enrollment = await req(
+    'POST',
+    '/v1/admin/enrollments',
+    { tenantId, hostId },
+    adminToken
+  );
+  assert.equal(enrollment.status, 201);
+  const enrolled = await req('POST', '/v1/agents/enroll', {
+    enrollmentToken: enrollment.json.enrollmentToken,
+    hostId
+  });
+  assert.equal(enrolled.status, 201);
+
+  const ingested = await req(
+    'POST',
+    '/v1/telemetry',
+    {
+      hostId,
+      agentVersion: 'ci-test',
+      sequence: 1,
+      batchId: randomUUID(),
+      metrics: [
+        { name: 'temperature_c', value: 85, unit: 'celsius', observedAt: new Date().toISOString() }
+      ]
+    },
+    enrolled.json.credential as string
+  );
+  assert.equal(ingested.status, 202);
+
+  let incidentId: string | undefined;
+  for (let attempt = 0; attempt < 40 && !incidentId; attempt++) {
+    const incidents = await listIncidents(tenantId, adminToken);
+    incidentId = incidents[0]?.id as string | undefined;
+    if (!incidentId) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(incidentId, 'telemetry ingestion should open an incident');
+  const incidents = await listIncidents(tenantId, adminToken);
+  assert.equal(incidents[0]?.status, 'open');
+
+  const attempts = await pool.query(
+    `SELECT outcome, detail FROM notification_attempts
+     WHERE intent_id IN (SELECT id FROM notification_intents WHERE incident_id = $1)`,
+    [incidentId]
+  );
+  assert.equal(attempts.rows.length, 2);
+  assert.ok(attempts.rows.every((row) => row.outcome === 'skipped'));
+  assert.ok(attempts.rows.every((row) => row.detail === 'no delivery channel configured'));
+});
+
 test('incident workflow: acknowledge, assign, notes, severity, resolve', async () => {
   await resetDb();
   const { tenantId, adminToken, userToken, userId } = await makeTenant();
