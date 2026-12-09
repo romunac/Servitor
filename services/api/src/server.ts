@@ -351,15 +351,25 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   // --- Health / readiness ---
 
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
-  app.get('/ready', async (_req, res) => {
-    try {
-      await db.query('SELECT 1');
-      if (!redis.isReady) throw new Error('Redis is not ready');
-      res.json({ status: 'ready' });
-    } catch {
-      res.status(503).json({ status: 'not_ready' });
+  app.get(
+    '/ready',
+    rateLimit({
+      windowMs: 60 * 1000,
+      limit: 600,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { error: 'too_many_requests' }
+    }),
+    async (_req, res) => {
+      try {
+        await db.query('SELECT 1');
+        if (!redis.isReady) throw new Error('Redis is not ready');
+        res.json({ status: 'ready' });
+      } catch {
+        res.status(503).json({ status: 'not_ready' });
+      }
     }
-  });
+  );
 
   // --- User auth endpoints ---
 
