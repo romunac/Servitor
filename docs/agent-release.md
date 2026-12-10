@@ -2,7 +2,7 @@
 
 ## Release artifacts
 
-Push a version tag such as `v0.2.0` to run `.github/workflows/release-agent.yml`. The workflow is configured to build versioned Linux amd64 and arm64 tarballs with Go 1.26, emit `SHA256SUMS`, create a GitHub Release, and attach GitHub build provenance attestations. No release artifact exists until this workflow has completed for a tag.
+Push a version tag such as `v0.2.0` to run `.github/workflows/release-agent.yml`. The tag must be `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-rc.N` and must point at a commit on `main`; the workflow then runs the full CI suite (`.github/workflows/ci.yml`) and stops before building if any check fails. A `-rc.N` tag is published as a GitHub pre-release. The workflow is configured to build versioned Linux amd64 and arm64 tarballs with Go 1.26, emit `SHA256SUMS`, create a GitHub Release, and attach GitHub build provenance attestations. No release artifact exists until this workflow has completed for a tag.
 
 Each package contains `servitor-agent` and a `VERSION` file. The binary reports the tag as its agent version. Verify a downloaded artifact and its provenance before installation:
 
