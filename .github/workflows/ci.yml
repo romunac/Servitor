@@ -60,6 +60,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: 1.26.x
+          check-latest: true
           cache-dependency-path: agent/go.mod
       - name: Check Go formatting
         run: test -z "$(gofmt -l $(find . -name '*.go' -print))"
@@ -108,6 +109,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: 1.26.x
+          check-latest: true
           cache-dependency-path: agent/go.mod
       - name: Scan Go dependencies and standard library
         run: |
