@@ -1,9 +1,10 @@
 import 'dotenv/config';
+import './config.js';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { pool } from './store.js';
 
-const migrations = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql'];
+const migrations = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql'];
 
 try {
   for (const name of migrations) {

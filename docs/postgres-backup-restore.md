@@ -29,12 +29,32 @@ docker compose -f deploy/compose.yaml exec -T postgres \
 
 Compare expected tables, row counts, and recent records with the source or a known-good manifest. Run application readiness and migration checks against the restored instance. Keep the original backup unchanged until validation is complete; drop a temporary restore database only after confirming its exact name and that it is not in use.
 
-## Repeatable restore verification
-
-Run the repository's isolated smoke procedure with Docker available:
+## Repeatable restore drill
 
 ```sh
-bash scripts/verify-postgres-restore.sh
+bash scripts/verify-postgres-restore.sh                       # disposable Docker container
+DRILL_PG_ADMIN_URL=postgres://user:pass@host:5432/postgres \
+  bash scripts/verify-postgres-restore.sh                     # an existing disposable server
 ```
 
-The script starts a disposable PostgreSQL 16 container without publishing a host port, applies the checked-in initial migration, inserts linked tenant/host/batch/sample data, creates a custom-format dump, restores it into a fresh database, and checks that the expected tenant and telemetry row survived. It removes only its uniquely named test container on exit. This verifies the migration's current schema and basic dump/restore path; it does not verify a production backup, encryption, point-in-time recovery, retention, or disaster-recovery objectives. Restore actual backups periodically using the isolated procedure above.
+The drill applies **every** checked-in migration (001–004) to a fresh database and inserts linked data: a tenant, user, membership, host, batch, 1,000 samples, policy, incident, notification intent, retention override, and audit event. It then takes a custom-format dump and restores it into a second fresh database. It checks that:
+
+- row counts match in the main tables;
+- row-level security is enabled and forced on the tenant tables;
+- the audit append-only trigger still refuses `DELETE`;
+- the migrations re-apply cleanly to the restored copy, as an upgrade would.
+
+It prints the dump and restore times. The Docker mode removes only its uniquely named container; the server mode creates and drops two uniquely named databases. Never point `DRILL_PG_ADMIN_URL` at production. The drill runs in CI (`ops` job).
+
+**Recovery assumptions.**
+
+- Production uses the managed provider's automated encrypted backups with point-in-time recovery (PITR).
+- Restores always go to a *new* instance or database, never over the live one.
+- Agents buffer up to 5 MiB of telemetry while the API is unavailable, so a short outage during a restore loses no telemetry that fits in that spool.
+- Recovery point and recovery time objectives (RPO/RTO) are **not yet agreed**.
+
+| Date (UTC) | Where | Data | Dump | Restore | Result |
+|---|---|---|---|---|---|
+| 2026-12-10 | Local PostgreSQL 16 (server mode), development container | Drill fixture (1,000 samples) | 119 ms | 198 ms | Passed: counts equal, RLS 6/6, audit DELETE refused, migrations re-apply |
+
+The drill shows the schema and the dump/restore path work. It does **not** verify production backups, encryption, PITR, retention, or disaster-recovery objectives. Restore a real backup into an isolated instance at least quarterly using the procedure above, and add a row to this table each time.

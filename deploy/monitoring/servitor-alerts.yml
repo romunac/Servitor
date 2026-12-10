@@ -1,0 +1,81 @@
+# Alert rules for the Servitor API (issue #19). Thresholds are starting
+# points: tune them against observed behaviour and record changes in
+# docs/production-operations.md. Each alert names the runbook section.
+groups:
+  - name: servitor-availability
+    rules:
+      - alert: ServitorApiDown
+        expr: up{job="servitor-api"} == 0
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: Servitor API is not answering /metrics
+          runbook: docs/production-operations.md#api-down
+      - alert: ServitorPublicEndpointDown
+        expr: probe_success{job="servitor-public-health"} == 0
+        for: 3m
+        labels: {severity: page}
+        annotations:
+          summary: Public HTTPS /health check is failing (TLS edge or API)
+          runbook: docs/production-operations.md#api-down
+      - alert: ServitorTlsCertificateExpiring
+        expr: probe_ssl_earliest_cert_expiry{job="servitor-public-health"} - time() < 14 * 86400
+        for: 1h
+        labels: {severity: ticket}
+        annotations:
+          summary: Public TLS certificate expires in under 14 days (automatic renewal may be failing)
+          runbook: docs/production-operations.md#tls
+      - alert: ServitorDatabaseDown
+        expr: servitor_database_up == 0
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: The API cannot reach PostgreSQL
+          runbook: docs/production-operations.md#database-down
+      - alert: ServitorRedisDown
+        expr: servitor_redis_up == 0
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: Redis is not ready; /ready reports not_ready
+          runbook: docs/production-operations.md#redis-down
+
+  - name: servitor-notifications
+    rules:
+      - alert: ServitorNotificationBacklog
+        expr: servitor_notification_oldest_pending_seconds > 300 and on(channel) servitor_notification_channel_configured == 1
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: '{{ $labels.channel }} notifications have been pending for more than 5 minutes'
+          runbook: docs/production-operations.md#notification-backlog
+      - alert: ServitorNotificationFailures
+        expr: delta(servitor_notification_intents{status="failed"}[30m]) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: '{{ $labels.channel }} notifications ended in failed status in the last 30 minutes'
+          runbook: docs/production-operations.md#notification-failures
+      - alert: ServitorNoNotificationChannel
+        expr: sum(servitor_notification_channel_configured) == 0
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: No email or Web Push transport is configured; alerts are recorded but not delivered
+          runbook: docs/production-operations.md#notification-config
+
+  - name: servitor-lifecycle
+    rules:
+      - alert: ServitorLifecycleJobFailed
+        expr: servitor_lifecycle_failed_runs_24h > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: A {{ $labels.job }} job failed in the last 24 hours
+          runbook: docs/data-lifecycle.md#failures-and-retries
+      - alert: ServitorRetentionStale
+        # Only meaningful once RETENTION_ENFORCEMENT_ENABLED=true.
+        expr: time() - servitor_lifecycle_last_success_timestamp_seconds{job="retention"} > 2 * 86400
+        for: 1h
+        labels: {severity: ticket}
+        annotations:
+          summary: Retention has not completed a non-dry run in 2 days
+          runbook: docs/data-lifecycle.md#failures-and-retries

@@ -1,0 +1,27 @@
+# Public TLS edge for the Servitor API (issue #19).
+{
+	email {$ACME_EMAIL}
+}
+
+{$SERVITOR_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+	request_body {
+		max_size 1MB
+	}
+	# /metrics is scraped on the internal network only.
+	@metrics path /metrics
+	respond @metrics 404
+
+	reverse_proxy api:8080 {
+		health_uri /health
+		health_interval 15s
+		# Server-sent events (fleet stream) must not be buffered.
+		flush_interval -1
+	}
+}

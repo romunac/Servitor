@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -134,37 +135,82 @@ func memoryPercent() (float64, error) {
 	return 100 * (total - available) / total, nil
 }
 
-func temperatures() []Metric {
-	var out []Metric
+// SensorReport describes one discovered temperature input, whether or not
+// it produced a usable reading. It is what --list-sensors prints.
+type SensorReport struct {
+	Path   string   `json:"path"`
+	Kind   string   `json:"kind"`            // "hwmon" or "thermal_zone"
+	Chip   string   `json:"chip,omitempty"`  // hwmon "name" or thermal zone "type"
+	Label  string   `json:"label,omitempty"` // hwmon tempN_label, when present
+	Source string   `json:"source"`          // the source string sent with samples
+	Status string   `json:"status"`          // ok | unreadable | parse_error | out_of_range
+	Value  *float64 `json:"valueCelsius,omitempty"`
+	Unit   string   `json:"unit"`
+	Error  string   `json:"error,omitempty"`
+}
+
+// DiscoverTemperatures lists every hwmon temp*_input and thermal zone temp
+// file with its status. Values are millidegrees Celsius in sysfs; anything
+// outside -40..200 C is reported as out_of_range and never sent.
+func DiscoverTemperatures() []SensorReport {
+	var out []SensorReport
 	inputs, _ := filepath.Glob(filepath.Join(root, "sys/class/hwmon/hwmon*/temp*_input"))
+	sort.Strings(inputs)
 	for _, path := range inputs {
-		if c, ok := readMillidegrees(path); ok {
-			out = append(out, Metric{"temperature_c", c, "celsius", hwmonSource(path)})
-		}
+		dir := filepath.Dir(path)
+		sensor := strings.TrimSuffix(filepath.Base(path), "_input")
+		out = append(out, readSensor(SensorReport{
+			Path:   path,
+			Kind:   "hwmon",
+			Chip:   readTrimmed(filepath.Join(dir, "name")),
+			Label:  readTrimmed(filepath.Join(dir, sensor+"_label")),
+			Source: hwmonSource(path),
+			Unit:   "celsius",
+		}))
 	}
 	zones, _ := filepath.Glob(filepath.Join(root, "sys/class/thermal/thermal_zone*/temp"))
+	sort.Strings(zones)
 	for _, path := range zones {
-		if c, ok := readMillidegrees(path); ok {
-			out = append(out, Metric{"temperature_c", c, "celsius", thermalZoneSource(path)})
-		}
+		out = append(out, readSensor(SensorReport{
+			Path:   path,
+			Kind:   "thermal_zone",
+			Chip:   readTrimmed(filepath.Join(filepath.Dir(path), "type")),
+			Source: thermalZoneSource(path),
+			Unit:   "celsius",
+		}))
 	}
 	return out
 }
 
-func readMillidegrees(path string) (float64, bool) {
-	b, err := os.ReadFile(path)
+func readSensor(r SensorReport) SensorReport {
+	b, err := os.ReadFile(r.Path)
 	if err != nil {
-		return 0, false
+		r.Status, r.Error = "unreadable", err.Error()
+		return r
 	}
 	raw, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
 	if err != nil {
-		return 0, false
+		r.Status, r.Error = "parse_error", err.Error()
+		return r
 	}
 	c := raw / 1000
+	r.Value = &c
 	if c < -40 || c > 200 {
-		return 0, false
+		r.Status = "out_of_range"
+		return r
 	}
-	return c, true
+	r.Status = "ok"
+	return r
+}
+
+func temperatures() []Metric {
+	var out []Metric
+	for _, r := range DiscoverTemperatures() {
+		if r.Status == "ok" {
+			out = append(out, Metric{"temperature_c", *r.Value, "celsius", r.Source})
+		}
+	}
+	return out
 }
 
 // hwmonSource names one sensor of a hwmon chip, e.g. "hwmon1/coretemp/Core 0".

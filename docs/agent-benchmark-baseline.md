@@ -34,8 +34,38 @@ bash scripts/benchmark-agent.sh | tee benchmark-small-x86_64.txt
 
 Use a distinct `BENCHMARK_HOST_CLASS` and output file for every host/run. The output includes detected kernel, architecture, CPU count, memory, agent commit, Go version, CPU percentage, average RSS, and peak RSS. If an HTTP stub or sensor is unavailable, record that condition; do not treat missing temperature sensors as a representative hardware run.
 
+## Collecting evidence for a host profile
+
+`scripts/collect-host-evidence.sh` wraps the benchmark for one host profile. It records:
+
+- host metadata: OS, kernel, CPU, memory, virtualization type, DMI vendor and model (serial numbers are not read);
+- the agent's sensor discovery report (`servitor-agent --list-sensors`);
+- `EVIDENCE_RUNS` benchmark runs (default 3).
+
+It writes everything to `evidence/<host-class>-<timestamp>/`, with a `summary.md` showing the median, minimum and maximum against the targets.
+
+```sh
+BENCHMARK_HOST_CLASS=standard-x86_64 EVIDENCE_RUNS=3 \
+BENCHMARK_NOTES="idle 1U server, ambient ~22 C, performance governor, no other agents" \
+bash scripts/collect-host-evidence.sh
+```
+
+Each benchmark output now also records start and finish times (UTC), virtualization (`systemd-detect-virt`), CPU governor, load average, agent version and free-text notes. The summary marks any run where `virtualization` is not `none` as **not physical-host evidence**. Review the directory before committing it, and link it from the table below.
+
 ## Measurement status
 
-No representative-host measurements are checked in yet. CI builds and tests the agent on GitHub-hosted Linux runners, but those runners are not the reference hardware profiles above. Capture and retain at least three runs per profile with the specified host metadata before presenting the targets as measured performance.
+| Profile | Host and conditions | Runs | Median CPU (% of one core) | Median / max RSS | Sensors | Status |
+|---|---|---|---|---|---|---|
+| Small x86_64 | — | 0 | — | — | — | **Unvalidated** |
+| Standard x86_64 | — | 0 | — | — | — | **Unvalidated** |
+| ARM64 | — | 0 | — | — | — | **Unvalidated** |
 
-The harness measures agent CPU and RSS only. It does not measure database/API load, policy evaluation latency, notification dispatch, or provider delivery latency. For an end-to-end thermal test, record the time from the sample being accepted to the notification intent/dispatch outcome separately from any time a downstream email or push provider takes to deliver it. The current API records notification attempts as `skipped`; therefore there is no provider-delivery measurement to report.
+No physical-host measurement has been recorded yet. This work was done in a cloud development container, not a supported physical host, so its results are not entered above. As a check that the harness works, a 2 × 4-second smoke run there (`virtualization=docker`) measured about 0.1% CPU and 8.7 MiB RSS, with no temperature inputs found. That is not evidence for any profile.
+
+CI builds and tests the agent on GitHub-hosted runners, and those runners are not reference hardware either. Capture and keep at least three runs per profile, with the host metadata, before presenting the targets as measured performance.
+
+### Known limitations
+
+- The harness measures agent CPU and RSS against a local stub. It does not measure API or database load, policy evaluation, or notification delivery. For those, see [alert delivery evidence](alert-delivery.md#evidence-recorded).
+- Each collection cycle reads `/proc/stat` twice, 100 ms apart. CPU cost scales with the sampling interval (default 5 s in production, 1 s in the benchmark), so the benchmark is deliberately pessimistic.
+- Results from VMs, containers or CI runners must be labelled as such and never stand in for a physical profile.

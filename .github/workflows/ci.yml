@@ -67,6 +67,25 @@ jobs:
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o /tmp/servitor-agent-amd64 ./cmd/servitor-agent
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -o /tmp/servitor-agent-arm64 ./cmd/servitor-agent
+      - name: Agent install, upgrade, and rollback drill (local packages)
+        run: bash ../scripts/agent-upgrade-rollback-drill.sh
+
+  ops:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PostgreSQL backup and restore drill (disposable container)
+        run: bash scripts/verify-postgres-restore.sh
+      - name: Build the production API image
+        run: docker build -f services/api/Dockerfile -t servitor-api:ci services/api
+      - name: Validate the production compose file
+        run: |
+          mkdir -p deploy/production/secrets
+          for n in database_url redis_url jwt_secret smtp_url vapid_private_key metrics_token; do
+            echo placeholder > "deploy/production/secrets/$n"
+          done
+          SERVITOR_DOMAIN=api.example.invalid ACME_EMAIL=ops@example.invalid \
+            docker compose -f deploy/production/compose.yaml config --quiet
 
   security:
     runs-on: ubuntu-latest

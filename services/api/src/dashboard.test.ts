@@ -20,7 +20,7 @@ let baseUrl = '';
 let server: ReturnType<ReturnType<typeof createApp>['listen']>;
 
 async function applyMigrations(): Promise<void> {
-  for (const name of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql']) {
+  for (const name of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql']) {
     const path = fileURLToPath(new URL(`./migrations/${name}`, import.meta.url));
     await pool.query(await readFile(path, 'utf8'));
   }
@@ -28,7 +28,7 @@ async function applyMigrations(): Promise<void> {
 
 async function resetDb(): Promise<void> {
   await pool.query(
-    'TRUNCATE notification_attempts, notification_intents, incident_notes, incident_events, alert_policy_versions, alert_policies, refresh_tokens, tenant_memberships, users, agent_credentials, enrollment_tokens, audit_events, metric_samples, metric_batches, incidents, hosts, tenants RESTART IDENTITY CASCADE'
+    'TRUNCATE lifecycle_job_runs, tenant_deletion_requests, tenant_retention_policies, webpush_subscriptions, notification_attempts, notification_intents, incident_notes, incident_events, alert_policy_versions, alert_policies, refresh_tokens, tenant_memberships, users, agent_credentials, enrollment_tokens, audit_events, metric_samples, metric_batches, incidents, hosts, tenants RESTART IDENTITY CASCADE'
   );
 }
 
@@ -343,7 +343,7 @@ test('sustained-duration conditions gate incident opening', async () => {
   assert.equal(evaluated.json.incidentsOpened, 1);
 });
 
-test('notification intents are deduped and attempts recorded', async () => {
+test('notification intents are deduped and stay pending without a transport', async () => {
   await resetDb();
   const { tenantId, adminToken } = await makeTenant();
   const hostId = await insertHost(tenantId, 60_000);
@@ -363,9 +363,9 @@ test('notification intents are deduped and attempts recorded', async () => {
      WHERE intent_id IN (SELECT id FROM notification_intents WHERE incident_id = $1)`,
     [incidentId]
   );
-  assert.equal(attempts.rows.length, 2);
-  assert.ok(attempts.rows.every((r) => r.outcome === 'skipped'));
-  assert.ok(attempts.rows.every((r) => r.detail === 'no delivery channel configured'));
+  // No transport is configured in this app, so nothing was attempted and
+  // the intents are kept for delivery once a channel is configured.
+  assert.equal(attempts.rows.length, 0);
 
   // Re-evaluation creates no duplicate intents.
   await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
@@ -373,7 +373,7 @@ test('notification intents are deduped and attempts recorded', async () => {
   assert.equal(again.rows[0].n, 2);
 });
 
-test('telemetry ingestion evaluates policy and records the notification outcome', async () => {
+test('telemetry ingestion evaluates policy and records a pending notification intent', async () => {
   await resetDb();
   const { tenantId, adminToken } = await makeTenant();
   await makePolicy(tenantId, adminToken, { sustainedSeconds: 0 });
@@ -423,9 +423,10 @@ test('telemetry ingestion evaluates policy and records the notification outcome'
      WHERE intent_id IN (SELECT id FROM notification_intents WHERE incident_id = $1)`,
     [incidentId]
   );
-  assert.equal(attempts.rows.length, 2);
-  assert.ok(attempts.rows.every((row) => row.outcome === 'skipped'));
-  assert.ok(attempts.rows.every((row) => row.detail === 'no delivery channel configured'));
+  assert.equal(attempts.rows.length, 0);
+  const intents = await pool.query('SELECT status FROM notification_intents WHERE incident_id = $1', [incidentId]);
+  assert.equal(intents.rows.length, 2);
+  assert.ok(intents.rows.every((row) => row.status === 'pending'));
 });
 
 test('incident workflow: acknowledge, assign, notes, severity, resolve', async () => {

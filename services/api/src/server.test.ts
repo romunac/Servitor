@@ -20,7 +20,7 @@ let baseUrl = '';
 let server: ReturnType<ReturnType<typeof createApp>['listen']>;
 
 async function applyMigrations(): Promise<void> {
-  for (const name of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql']) {
+  for (const name of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql']) {
     const path = fileURLToPath(new URL(`./migrations/${name}`, import.meta.url));
     await pool.query(await readFile(path, 'utf8'));
   }
@@ -28,7 +28,7 @@ async function applyMigrations(): Promise<void> {
 
 async function resetDb(): Promise<void> {
   await pool.query(
-    'TRUNCATE notification_attempts, notification_intents, incident_notes, incident_events, alert_policy_versions, alert_policies, refresh_tokens, tenant_memberships, users, agent_credentials, enrollment_tokens, audit_events, metric_samples, metric_batches, incidents, hosts, tenants RESTART IDENTITY CASCADE'
+    'TRUNCATE lifecycle_job_runs, tenant_deletion_requests, tenant_retention_policies, webpush_subscriptions, notification_attempts, notification_intents, incident_notes, incident_events, alert_policy_versions, alert_policies, refresh_tokens, tenant_memberships, users, agent_credentials, enrollment_tokens, audit_events, metric_samples, metric_batches, incidents, hosts, tenants RESTART IDENTITY CASCADE'
   );
 }
 
