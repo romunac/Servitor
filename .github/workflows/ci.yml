@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  # The agent release workflow calls this so nothing is published unless the full suite passes.
+  workflow_call:
 
 permissions:
   contents: read

@@ -8,7 +8,37 @@ permissions:
   contents: read
 
 jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require a semantic version tag on a commit from main
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::Tag '$VERSION' must look like v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag '$VERSION' points at a commit that is not on main"
+            exit 1
+          fi
+
+  ci:
+    needs: check-tag
+    uses: ./.github/workflows/ci.yml
+    # A called workflow can only use permissions its caller grants, even for jobs it skips.
+    permissions:
+      contents: read
+      pull-requests: read
+
   build:
+    needs: ci
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -74,4 +104,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ github.ref_name }}
-        run: gh release create "$VERSION" dist/* --generate-notes
+        run: |
+          set -euo pipefail
+          prerelease=()
+          if [[ "$VERSION" == *-rc.* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$VERSION" dist/* --verify-tag --generate-notes "${prerelease[@]}"
