@@ -5,3 +5,4 @@ coverage/
 *.log
 agent/servitor-agent
 agent/data/
+deploy/production/secrets/

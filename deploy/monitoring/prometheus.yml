@@ -1,0 +1,32 @@
+# Example Prometheus configuration for the Servitor API (issue #19).
+# The metrics token is read from a file; never inline it.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - servitor-alerts.yml
+
+scrape_configs:
+  - job_name: servitor-api
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/servitor_metrics_token
+    static_configs:
+      - targets: ['api:8080']
+
+  # External availability through the public TLS edge (blackbox exporter).
+  - job_name: servitor-public-health
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets: ['https://api.example.invalid/health']
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
