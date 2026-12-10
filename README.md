@@ -77,7 +77,6 @@ The agent stores the returned per-agent credential in `./data/agent-credential` 
 - [Agent benchmark baseline and measurement procedure](docs/agent-benchmark-baseline.md)
 - [Supported host and sensor matrix](docs/supported-hosts.md)
 - [Agent release, install, update, and rollback](docs/agent-release.md)
-- The original [Ubuntu Server project PDF](Projeto%20Ubuntu%20Server.pdf) is retained as historical source material; the Servitor blueprint is the current product direction.
 
 ## CI and release evidence
 
