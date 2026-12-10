@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import './config.js';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -24,6 +25,17 @@ import {
 } from './auth.js';
 import { pool as defaultPool } from './store.js';
 import { evaluateTenant, healthState, SENSOR_WINDOW_MS, type HealthState } from './evaluate.js';
+import { Dispatcher, transportsFromEnv } from './notify.js';
+import {
+  LIFECYCLE_LOCK_KEY,
+  effectiveRetention,
+  retentionDefaultsFromEnv,
+  runDueTenantDeletions,
+  runRetention,
+  runRetentionForAllTenants,
+  withAdvisoryLock,
+  type RetentionDefaults
+} from './lifecycle.js';
 import type pg from 'pg';
 
 type Db = Pick<pg.Pool, 'connect' | 'query'>;
@@ -245,6 +257,14 @@ async function fleetSnapshot(
 
 export interface CreateAppOptions {
   jwtSecret?: string;
+  /** Notification dispatcher; kicked after telemetry evaluation. */
+  dispatcher?: { kick(): void; readonly enabled: boolean; readonly channels: string[] };
+  retentionDefaults?: RetentionDefaults;
+  /** Bearer token for GET /metrics. When unset, /metrics returns 404. */
+  metricsToken?: string;
+  /** Grace period before a tenant deletion request is executed. */
+  tenantDeletionGraceDays?: number;
+  vapidPublicKey?: string;
 }
 
 export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}): express.Express {
@@ -252,6 +272,11 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const app = express();
   const redis = createClient({ url: process.env.REDIS_URL });
   const batchSchema = makeBatchSchema(Number(process.env.MAX_BATCH_SIZE ?? 250));
+  const dispatcher = options.dispatcher;
+  const retentionDefaults = options.retentionDefaults ?? retentionDefaultsFromEnv();
+  const metricsToken = options.metricsToken ?? process.env.METRICS_TOKEN;
+  const deletionGraceDays = options.tenantDeletionGraceDays ?? (Number(process.env.TENANT_DELETION_GRACE_DAYS) || 30);
+  const vapidPublicKey = options.vapidPublicKey ?? process.env.VAPID_PUBLIC_KEY;
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb', strict: true }));
@@ -1234,6 +1259,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       const user = await requireTenant(req, res, tenantId, 'analyst');
       if (!user) return;
       const result = await evaluateTenant(db, tenantId);
+      if (result.incidentsOpened + result.incidentsEscalated > 0) dispatcher?.kick();
       res.json(result);
     })
   );
@@ -1617,6 +1643,366 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     })
   );
 
+  // --- Notification delivery: Web Push subscriptions and delivery status ---
+
+  app.get('/v1/webpush/public-key', (_req, res) => {
+    if (!vapidPublicKey || !dispatcher?.channels.includes('webpush')) {
+      res.status(404).json({ error: 'webpush_not_configured' });
+      return;
+    }
+    res.json({ publicKey: vapidPublicKey });
+  });
+
+  const webPushSubscriptionSchema = z.object({
+    endpoint: z.string().url().max(2048).refine((v) => v.startsWith('https://'), 'endpoint must be https'),
+    keys: z.object({ p256dh: z.string().min(1).max(512), auth: z.string().min(1).max(512) })
+  });
+
+  app.post(
+    '/v1/tenants/:tenantId/webpush-subscriptions',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const parsed = webPushSubscriptionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const saved = await client.query(
+          `INSERT INTO webpush_subscriptions (tenant_id, user_id, endpoint, p256dh, auth)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (tenant_id, endpoint) DO UPDATE SET user_id = EXCLUDED.user_id, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth
+           RETURNING id`,
+          [tenantId, user.id, parsed.data.endpoint, parsed.data.keys.p256dh, parsed.data.keys.auth]
+        );
+        const id = saved.rows[0].id as string;
+        await audit(client, { tenantId, actorId: user.id, action: 'webpush_subscribed', subjectType: 'webpush_subscription', subjectId: id });
+        await client.query('COMMIT');
+        res.status(201).json({ id });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.delete(
+    '/v1/tenants/:tenantId/webpush-subscriptions/:subscriptionId',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const subscriptionId = tenantIdSchema.safeParse(req.params.subscriptionId);
+      if (!subscriptionId.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const isAdmin = user.memberships.some((m) => m.tenantId === tenantId && m.role === 'tenant_admin');
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const deleted = await client.query(
+          `DELETE FROM webpush_subscriptions WHERE id = $1 AND tenant_id = $2 AND ($3::boolean OR user_id = $4) RETURNING id`,
+          [subscriptionId.data, tenantId, isAdmin, user.id]
+        );
+        if (deleted.rowCount) {
+          await audit(client, { tenantId, actorId: user.id, action: 'webpush_unsubscribed', subjectType: 'webpush_subscription', subjectId: subscriptionId.data });
+        }
+        await client.query('COMMIT');
+        if (!deleted.rowCount) {
+          res.status(404).json({ error: 'not_found' });
+          return;
+        }
+        res.status(204).end();
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.get(
+    '/v1/tenants/:tenantId/notifications',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const limit = Math.min(Math.max(Number(req.query.limit ?? 100) || 100, 1), 500);
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const rows = await client.query(
+          `SELECT i.id, i.incident_id AS "incidentId", i.channel, i.status, i.attempt_count AS "attemptCount",
+                  i.created_at AS "createdAt", i.sent_at AS "sentAt", i.next_attempt_at AS "nextAttemptAt",
+                  i.last_error AS "lastError",
+                  COALESCE((SELECT json_agg(json_build_object('outcome', a.outcome, 'attemptedAt', a.attempted_at,
+                              'provider', a.provider, 'providerMessageId', a.provider_message_id,
+                              'durationMs', a.duration_ms, 'detail', a.detail) ORDER BY a.attempted_at, a.id)
+                            FROM notification_attempts a WHERE a.intent_id = i.id AND a.tenant_id = $1), '[]'::json) AS attempts
+           FROM notification_intents i WHERE i.tenant_id = $1 ORDER BY i.created_at DESC LIMIT $2`,
+          [tenantId, limit]
+        );
+        await client.query('COMMIT');
+        res.json({ notifications: rows.rows, deliveryChannels: dispatcher?.channels ?? [] });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  // --- Tenant data lifecycle: retention policy and deletion requests ---
+
+  const retentionDays = z.number().int().min(1).max(3650).nullable().optional();
+  const retentionSchema = z.object({ telemetryDays: retentionDays, incidentDays: retentionDays, auditDays: retentionDays });
+
+  app.get(
+    '/v1/tenants/:tenantId/retention',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!user) return;
+      const policy = await effectiveRetention(db, tenantId, retentionDefaults);
+      const runs = await db.query(
+        `SELECT job, dry_run AS "dryRun", status, started_at AS "startedAt", finished_at AS "finishedAt", counts
+         FROM lifecycle_job_runs WHERE tenant_id = $1 ORDER BY started_at DESC LIMIT 10`,
+        [tenantId]
+      );
+      const deletion = await db.query(
+        `SELECT id, status, requested_at AS "requestedAt", execute_after AS "executeAfter"
+         FROM tenant_deletion_requests WHERE tenant_id = $1 AND status = 'pending'`,
+        [tenantId]
+      );
+      res.json({
+        policy,
+        defaults: retentionDefaults,
+        enforcementEnabled: process.env.RETENTION_ENFORCEMENT_ENABLED === 'true',
+        recentRuns: runs.rows,
+        pendingDeletion: deletion.rows[0] ?? null
+      });
+    })
+  );
+
+  app.put(
+    '/v1/tenants/:tenantId/retention',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const parsed = retentionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const p = parsed.data;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        await client.query(
+          `INSERT INTO tenant_retention_policies (tenant_id, telemetry_days, incident_days, audit_days, updated_by, updated_at)
+           VALUES ($1, $2, $3, $4, $5, now())
+           ON CONFLICT (tenant_id) DO UPDATE SET telemetry_days = EXCLUDED.telemetry_days, incident_days = EXCLUDED.incident_days,
+             audit_days = EXCLUDED.audit_days, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+          [tenantId, p.telemetryDays ?? null, p.incidentDays ?? null, p.auditDays ?? null, admin.id]
+        );
+        await audit(client, { tenantId, actorId: admin.id, action: 'retention_policy_updated', subjectType: 'tenant', subjectId: tenantId, details: p });
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+      res.json({ policy: await effectiveRetention(db, tenantId, retentionDefaults) });
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/retention/dry-run',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      res.json(await runRetention(db, tenantId, retentionDefaults, { dryRun: true }));
+    })
+  );
+
+  app.post(
+    '/v1/tenants/:tenantId/deletion-request',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      if ((req.body as { confirmTenantId?: unknown } | undefined)?.confirmTenantId !== tenantId) {
+        res.status(400).json({ error: 'confirmation_required' });
+        return;
+      }
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const created = await client.query(
+          `INSERT INTO tenant_deletion_requests (tenant_id, requested_by, execute_after)
+           VALUES ($1, $2, now() + ($3::int * interval '1 day'))
+           ON CONFLICT (tenant_id) WHERE status = 'pending' DO NOTHING
+           RETURNING id, execute_after AS "executeAfter"`,
+          [tenantId, admin.id, deletionGraceDays]
+        );
+        if (!created.rowCount) {
+          await client.query('ROLLBACK');
+          res.status(409).json({ error: 'deletion_already_requested' });
+          return;
+        }
+        await audit(client, {
+          tenantId,
+          actorId: admin.id,
+          action: 'tenant_deletion_requested',
+          subjectType: 'tenant',
+          subjectId: tenantId,
+          details: { executeAfter: created.rows[0].executeAfter }
+        });
+        await client.query('COMMIT');
+        res.status(201).json({ id: created.rows[0].id, executeAfter: created.rows[0].executeAfter });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.delete(
+    '/v1/tenants/:tenantId/deletion-request',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!admin) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const cancelled = await client.query(
+          `UPDATE tenant_deletion_requests SET status = 'cancelled' WHERE tenant_id = $1 AND status = 'pending' RETURNING id`,
+          [tenantId]
+        );
+        if (cancelled.rowCount) {
+          await audit(client, { tenantId, actorId: admin.id, action: 'tenant_deletion_cancelled', subjectType: 'tenant', subjectId: tenantId });
+        }
+        await client.query('COMMIT');
+        if (!cancelled.rowCount) {
+          res.status(404).json({ error: 'not_found' });
+          return;
+        }
+        res.json({ cancelled: true });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  // --- Operational metrics (Prometheus text format; aggregate, no tenant ids) ---
+
+  app.get(
+    '/metrics',
+    asyncHandler(async (req, res) => {
+      if (!metricsToken) {
+        res.status(404).json({ error: 'not_found' });
+        return;
+      }
+      const supplied = parseBearer(req) ?? '';
+      const a = createHash('sha256').update(supplied).digest();
+      const b = createHash('sha256').update(metricsToken).digest();
+      if (!timingSafeEqual(a, b)) {
+        res.status(401).json({ error: 'unauthorized' });
+        return;
+      }
+      const lines: string[] = [];
+      const metric = (name: string, help: string, type: 'gauge' | 'counter', samples: [string, number][]) => {
+        lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`);
+        for (const [labels, value] of samples) lines.push(`${name}${labels} ${value}`);
+      };
+      let dbUp = 1;
+      try {
+        await db.query('SELECT 1');
+      } catch {
+        dbUp = 0;
+      }
+      metric('servitor_up', 'API process is serving requests.', 'gauge', [['', 1]]);
+      metric('servitor_database_up', 'PostgreSQL answered SELECT 1.', 'gauge', [['', dbUp]]);
+      metric('servitor_redis_up', 'Redis client is ready.', 'gauge', [['', redis.isReady ? 1 : 0]]);
+      metric(
+        'servitor_notification_channel_configured',
+        'A delivery transport is configured for the channel.',
+        'gauge',
+        (['email', 'webpush'] as const).map((c) => [`{channel="${c}"}`, dispatcher?.channels.includes(c) ? 1 : 0])
+      );
+      if (dbUp) {
+        const intents = await db.query(
+          `SELECT channel, status, count(*)::int AS n,
+                  COALESCE(EXTRACT(EPOCH FROM now() - min(created_at) FILTER (WHERE status = 'pending')), 0)::float AS oldest
+           FROM notification_intents GROUP BY channel, status`
+        );
+        metric(
+          'servitor_notification_intents',
+          'Notification intents by channel and status.',
+          'gauge',
+          intents.rows.map((r) => [`{channel="${r.channel}",status="${r.status}"}`, Number(r.n)])
+        );
+        metric(
+          'servitor_notification_oldest_pending_seconds',
+          'Age of the oldest pending notification intent.',
+          'gauge',
+          intents.rows.filter((r) => r.status === 'pending').map((r) => [`{channel="${r.channel}"}`, Number(r.oldest)])
+        );
+        const runs = await db.query(
+          `SELECT job,
+                  COALESCE(EXTRACT(EPOCH FROM max(finished_at) FILTER (WHERE status = 'succeeded' AND NOT dry_run)), 0)::float AS last_ok,
+                  count(*) FILTER (WHERE status = 'failed' AND started_at > now() - interval '1 day')::int AS failed_24h
+           FROM lifecycle_job_runs GROUP BY job`
+        );
+        metric(
+          'servitor_lifecycle_last_success_timestamp_seconds',
+          'Unix time of the last successful non-dry-run lifecycle job, by job.',
+          'gauge',
+          runs.rows.map((r) => [`{job="${r.job}"}`, Number(r.last_ok)])
+        );
+        metric(
+          'servitor_lifecycle_failed_runs_24h',
+          'Failed lifecycle job runs (any tenant) in the last 24 hours.',
+          'gauge',
+          runs.rows.map((r) => [`{job="${r.job}"}`, Number(r.failed_24h)])
+        );
+      }
+      res.type('text/plain; version=0.0.4').send(`${lines.join('\n')}\n`);
+    })
+  );
+
   // --- Telemetry (per-agent credential; dev shared token only in dev) ---
 
   function devSharedTokenMatches(req: Request): boolean {
@@ -1701,9 +2087,11 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         }
         await client.query('COMMIT');
         // Evaluate alert policies asynchronously: never fail the 202.
-        void evaluateTenant(db, tenantId).catch((error: unknown) =>
-          console.error('evaluation_failed', error)
-        );
+        void evaluateTenant(db, tenantId)
+          .then((result) => {
+            if (result.incidentsOpened + result.incidentsEscalated > 0) dispatcher?.kick();
+          })
+          .catch((error: unknown) => console.error('evaluation_failed', error));
         res.status(202).json({ accepted: true, duplicate: inserted.rowCount === 0 });
       } catch (error) {
         await client.query('ROLLBACK').catch(() => undefined);
@@ -1724,11 +2112,54 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
 }
 
 export async function start(): Promise<void> {
-  const app = createApp();
+  const { transports, problems } = transportsFromEnv();
+  for (const problem of problems) console.warn('notification_config', problem);
+  const dispatcher = new Dispatcher(defaultPool, transports, {
+    appBaseUrl: process.env.APP_BASE_URL || null,
+    maxAttempts: Number(process.env.NOTIFY_MAX_ATTEMPTS) || undefined,
+    baseBackoffMs: Number(process.env.NOTIFY_BASE_BACKOFF_MS) || undefined
+  });
+  console.log('notification_channels', JSON.stringify(dispatcher.channels));
+  const app = createApp(defaultPool, { dispatcher });
   const redis = app.get('redis') as ReturnType<typeof createClient>;
   const port = Number(process.env.PORT ?? 8080);
   await redis.connect();
+  dispatcher.start(Number(process.env.NOTIFY_DISPATCH_INTERVAL_MS) || 5000);
+  scheduleLifecycleJobs();
   app.listen(port, () => console.log(`Servitor API listening on ${port}`));
+}
+
+/**
+ * Retention and due tenant deletions on an interval. Only one instance runs
+ * them at a time (PostgreSQL advisory lock). Unless
+ * RETENTION_ENFORCEMENT_ENABLED=true the jobs run as dry runs: they count
+ * and log what would be deleted, and delete nothing.
+ */
+function scheduleLifecycleJobs(): void {
+  if (process.env.LIFECYCLE_JOBS_ENABLED === 'false') return;
+  const intervalMs = Number(process.env.LIFECYCLE_JOB_INTERVAL_MS) || 6 * 60 * 60 * 1000;
+  const run = async () => {
+    const dryRun = process.env.RETENTION_ENFORCEMENT_ENABLED !== 'true';
+    const outcome = await withAdvisoryLock(defaultPool, LIFECYCLE_LOCK_KEY, async () => {
+      const retention = await runRetentionForAllTenants(defaultPool, retentionDefaultsFromEnv(), { dryRun });
+      const deletions = await runDueTenantDeletions(defaultPool, { dryRun });
+      return { retention, deletions };
+    });
+    if (!outcome) return;
+    console.log(
+      'lifecycle_jobs',
+      JSON.stringify({
+        dryRun,
+        retentionTenants: outcome.retention.results.length,
+        retentionFailures: outcome.retention.failures,
+        deletions: outcome.deletions.results.map((r) => ({ tenantId: r.tenantId, counts: r.counts })),
+        deletionFailures: outcome.deletions.failures
+      })
+    );
+  };
+  const tick = () => void run().catch((error) => console.error('lifecycle_jobs_failed', error instanceof Error ? error.message : String(error)));
+  setInterval(tick, intervalMs).unref();
+  setTimeout(tick, 60_000).unref();
 }
 
 const isMain =

@@ -106,21 +106,16 @@ async function recordNotificationIntent(
   severity: Severity
 ): Promise<void> {
   // One intent per incident per severity per channel; deduped by the
-  // unique (incident_id, channel, dedup_key). No delivery channel is
-  // implemented yet, so the attempt is recorded as skipped.
+  // unique (incident_id, channel, dedup_key). The intent is durable and
+  // starts 'pending'; delivery attempts are recorded by the dispatcher
+  // (notify.ts) once a transport for the channel is configured.
   for (const channel of ['email', 'webpush']) {
     const dedupKey = `${incidentId}:${severity}`;
-    const created = await client.query(
+    await client.query(
       `INSERT INTO notification_intents (tenant_id, incident_id, channel, dedup_key)
-       VALUES ($1, $2, $3, $4) ON CONFLICT (incident_id, channel, dedup_key) DO NOTHING RETURNING id`,
+       VALUES ($1, $2, $3, $4) ON CONFLICT (incident_id, channel, dedup_key) DO NOTHING`,
       [tenantId, incidentId, channel, dedupKey]
     );
-    if (created.rowCount) {
-      await client.query(
-        `INSERT INTO notification_attempts (intent_id, tenant_id, outcome, detail) VALUES ($1, $2, 'skipped', 'no delivery channel configured')`,
-        [created.rows[0].id, tenantId]
-      );
-    }
   }
 }
 
