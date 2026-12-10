@@ -540,3 +540,174 @@ test('fleet export is a tenant-scoped CSV and the SSE stream requires auth', asy
   assert.equal((snapshot.hosts as unknown[]).length, 1);
   await reader.cancel();
 });
+
+test('security: CSV export neutralizes spreadsheet formulas', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  await insertHost(tenantId, 60_000, '=HYPERLINK("http://evil.example","x")');
+  const csv = await req('GET', `/v1/tenants/${tenantId}/fleet/export`, undefined, adminToken);
+  assert.equal(csv.status, 200);
+  assert.ok(csv.text.includes(`"'=HYPERLINK(""http://evil.example"",""x"")"`));
+  assert.ok(!csv.text.includes(`,"=HYPERLINK`));
+});
+
+test('security: SSE stream ends when membership is revoked and is capped per user', async () => {
+  await resetDb();
+  const { tenantId, adminToken, userToken, userId } = await makeTenant('read_only_manager');
+  const open = await fetch(`${baseUrl}/v1/tenants/${tenantId}/fleet/stream`, {
+    headers: { authorization: `Bearer ${userToken}` }
+  });
+  assert.equal(open.status, 200);
+  const reader = open.body?.getReader();
+  assert.ok(reader);
+  await reader.read(); // first snapshot
+  await pool.query('DELETE FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2', [tenantId, userId]);
+  // The next tick re-checks membership and closes the stream.
+  let text = '';
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    text += new TextDecoder().decode(next.value);
+  }
+  assert.ok(text.includes('event: end'));
+  assert.ok(text.includes('forbidden'));
+
+  // Per-user cap: the sixth concurrent stream is refused.
+  const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
+  for (let i = 0; i < 5; i += 1) {
+    const r = await fetch(`${baseUrl}/v1/tenants/${tenantId}/fleet/stream`, {
+      headers: { authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(r.status, 200);
+    const rr = r.body!.getReader();
+    await rr.read();
+    readers.push(rr);
+  }
+  const sixth = await fetch(`${baseUrl}/v1/tenants/${tenantId}/fleet/stream`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(sixth.status, 429);
+  await sixth.text().catch(() => undefined);
+  for (const r of readers) await r.cancel();
+});
+
+test('security: telemetry rejects future-dated samples and inconsistent units', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const hostId = randomUUID();
+  const enrollment = await req('POST', '/v1/admin/enrollments', { tenantId, hostId }, adminToken);
+  const enrolled = await req('POST', '/v1/agents/enroll', {
+    enrollmentToken: enrollment.json.enrollmentToken,
+    hostId
+  });
+  assert.equal(enrolled.status, 201);
+  const credential = enrolled.json.credential as string;
+  const send = (metrics: unknown[]) =>
+    req('POST', '/v1/telemetry', { hostId, agentVersion: '0.1.0', sequence: 1, batchId: randomUUID(), metrics }, credential);
+
+  const future = await send([
+    { name: 'temperature_c', value: 99, unit: 'celsius', observedAt: new Date(Date.now() + 365 * 86400_000).toISOString() }
+  ]);
+  assert.equal(future.status, 400);
+  const wrongUnit = await send([
+    { name: 'temperature_c', value: 50, unit: 'percent', observedAt: new Date().toISOString() }
+  ]);
+  assert.equal(wrongUnit.status, 400);
+  const outOfRange = await send([
+    { name: 'cpu_percent', value: 1e9, unit: 'percent', observedAt: new Date().toISOString() }
+  ]);
+  assert.equal(outOfRange.status, 400);
+  const ok = await send([{ name: 'cpu_percent', value: 10, unit: 'percent', observedAt: new Date().toISOString() }]);
+  assert.equal(ok.status, 202);
+});
+
+test('security: a tenant cannot enroll or overwrite another tenant\'s host', async () => {
+  await resetDb();
+  const a = await makeTenant();
+  const b = await makeTenant();
+  const victimHost = await insertHost(b.tenantId, 60_000);
+  await pool.query(
+    `INSERT INTO agent_credentials (tenant_id, host_id, credential_hash) VALUES ($1, $2, $3)`,
+    [b.tenantId, victimHost, 'victim-credential-hash']
+  );
+
+  // Creating an enrollment for another tenant's host id is refused.
+  const created = await req('POST', '/v1/admin/enrollments', { tenantId: a.tenantId, hostId: victimHost }, a.adminToken);
+  assert.equal(created.status, 409);
+
+  // A token planted for that host id (bypassing the API) still cannot be used.
+  const planted = 'planted-enrollment-token';
+  await pool.query(
+    `INSERT INTO enrollment_tokens (tenant_id, host_id, token_hash, expires_at)
+     VALUES ($1, $2, encode(sha256($3::bytea), 'hex'), now() + interval '10 minutes')`,
+    [a.tenantId, victimHost, planted]
+  );
+  const enrolled = await req('POST', '/v1/agents/enroll', { enrollmentToken: planted, hostId: victimHost });
+  assert.equal(enrolled.status, 403);
+
+  // The victim's credential and host are untouched.
+  const cred = await pool.query('SELECT revoked_at FROM agent_credentials WHERE host_id = $1', [victimHost]);
+  assert.equal(cred.rows[0].revoked_at, null);
+  const host = await pool.query('SELECT tenant_id FROM hosts WHERE id = $1', [victimHost]);
+  assert.equal(host.rows[0].tenant_id, b.tenantId);
+});
+
+test('security: an admin cannot attach an existing account from another tenant', async () => {
+  await resetDb();
+  const a = await makeTenant();
+  const b = await makeTenant();
+  const victim = await pool.query('SELECT email FROM users WHERE id = $1', [b.userId]);
+  const attach = await req(
+    'POST',
+    '/v1/admin/users',
+    { tenantId: a.tenantId, email: victim.rows[0].email, password: 'whatever-password', role: 'tenant_admin' },
+    a.adminToken
+  );
+  assert.equal(attach.status, 409);
+  const memberships = await pool.query('SELECT tenant_id FROM tenant_memberships WHERE user_id = $1', [b.userId]);
+  assert.deepEqual(memberships.rows.map((r) => r.tenant_id), [b.tenantId]);
+
+  // Changing the role of an existing member of the same tenant still works.
+  const sameTenant = await pool.query('SELECT email FROM users WHERE id = $1', [a.userId]);
+  const update = await req(
+    'POST',
+    '/v1/admin/users',
+    { tenantId: a.tenantId, email: sameTenant.rows[0].email, password: 'ignored-password', role: 'read_only_manager' },
+    a.adminToken
+  );
+  assert.equal(update.status, 201);
+});
+
+test('security: active refresh tokens per user are bounded', async () => {
+  await resetDb();
+  const { adminId } = await makeTenant();
+  const email = (await pool.query('SELECT email FROM users WHERE id = $1', [adminId])).rows[0].email as string;
+  // A fresh app instance, so the shared login rate limiter of the other
+  // tests does not interfere.
+  const fresh = createApp(pool, { jwtSecret: JWT_SECRET });
+  const freshServer = await new Promise<ReturnType<typeof fresh.listen>>((resolve) => {
+    const srv = fresh.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const address = freshServer.address();
+  assert.ok(address && typeof address === 'object');
+  try {
+    for (let i = 0; i < 15; i += 1) {
+      const login: globalThis.Response = await fetch(`http://127.0.0.1:${address.port}/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password: 'password-one' })
+      });
+      assert.equal(login.status, 200);
+      await login.text();
+    }
+  } finally {
+    await new Promise<void>((resolve) => freshServer.close(() => resolve()));
+  }
+  const active = await pool.query(
+    'SELECT count(*)::int AS n FROM refresh_tokens WHERE user_id = $1 AND revoked_at IS NULL',
+    [adminId]
+  );
+  assert.ok(active.rows[0].n <= 10, `active refresh tokens = ${active.rows[0].n}`);
+  const total = await pool.query('SELECT count(*)::int AS n FROM refresh_tokens WHERE user_id = $1', [adminId]);
+  assert.ok(total.rows[0].n <= 11, `stored refresh tokens = ${total.rows[0].n}`);
+});

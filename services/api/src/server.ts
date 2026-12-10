@@ -11,7 +11,7 @@ import {
   LOCAL_DEV_TENANT_ID,
   devSharedTokenAllowed,
   devSharedTokenWarning,
-  hashPassword,
+  hashPasswordAsync,
   hasRole,
   isRole,
   matchesHash,
@@ -19,11 +19,18 @@ import {
   sha256Hex,
   signJwt,
   verifyJwt,
-  verifyPassword,
+  verifyPasswordAsync,
   type Role
 } from './auth.js';
 import { pool as defaultPool } from './store.js';
-import { evaluateTenant, healthState, SENSOR_WINDOW_MS, type HealthState } from './evaluate.js';
+import {
+  evaluateTenant,
+  healthState,
+  MAX_FUTURE_SKEW_MS,
+  MAX_SAMPLE_AGE_MS,
+  SENSOR_WINDOW_MS,
+  type HealthState
+} from './evaluate.js';
 import type pg from 'pg';
 
 type Db = Pick<pg.Pool, 'connect' | 'query'>;
@@ -77,13 +84,51 @@ function asyncHandler(
   };
 }
 
-const metric = z.object({
-  name: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
-  value: z.number().finite(),
-  unit: z.enum(['celsius', 'percent']),
-  source: z.string().min(1).max(100).optional(),
-  observedAt: z.string().datetime({ offset: true })
-});
+const METRIC_RULES = {
+  temperature_c: { unit: 'celsius', min: -100, max: 250 },
+  cpu_percent: { unit: 'percent', min: 0, max: 100 },
+  memory_percent: { unit: 'percent', min: 0, max: 100 }
+} as const;
+const metric = z
+  .object({
+    name: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
+    value: z.number().finite(),
+    unit: z.enum(['celsius', 'percent']),
+    source: z.string().min(1).max(100).optional(),
+    observedAt: z.string().datetime({ offset: true })
+  })
+  .superRefine((sample, ctx) => {
+    const rule = METRIC_RULES[sample.name];
+    if (sample.unit !== rule.unit) {
+      ctx.addIssue({ code: 'custom', path: ['unit'], message: `unit must be ${rule.unit} for ${sample.name}` });
+    }
+    if (sample.value < rule.min || sample.value > rule.max) {
+      ctx.addIssue({ code: 'custom', path: ['value'], message: `value must be between ${rule.min} and ${rule.max}` });
+    }
+  });
+
+/** True when a sample timestamp is inside the window the API accepts. */
+function observedAtAcceptable(observedAt: string, nowMs = Date.now()): boolean {
+  const at = Date.parse(observedAt);
+  return Number.isFinite(at) && at <= nowMs + MAX_FUTURE_SKEW_MS && at >= nowMs - MAX_SAMPLE_AGE_MS;
+}
+
+// Upper bound of refresh tokens (sessions) a user may hold at once; older
+// ones are revoked when a new one is issued, so the table cannot grow
+// without bound per account.
+const MAX_ACTIVE_REFRESH_TOKENS = 10;
+
+// Server-sent fleet streams are long-lived and each one polls the database;
+// cap them per user and per process.
+const MAX_STREAMS_PER_USER = 5;
+const FLEET_STREAM_INTERVAL_MS = 5000;
+
+let dummyPasswordHash: Promise<string> | null = null;
+/** Hash compared against when the user does not exist (computed once). */
+function getDummyPasswordHash(): Promise<string> {
+  dummyPasswordHash ??= hashPasswordAsync(randomBytes(32).toString('base64url'));
+  return dummyPasswordHash;
+}
 function makeBatchSchema(maxBatch: number) {
   return z.object({
     hostId: z.string().uuid(),
@@ -105,13 +150,13 @@ const loginSchema = z.object({
   email: z.string().email().max(254),
   password: z.string().min(1).max(200)
 });
-const refreshSchema = z.object({ refreshToken: z.string().min(1) });
+const refreshSchema = z.object({ refreshToken: z.string().min(1).max(512) });
 const enrollmentCreateSchema = z.object({
   tenantId: tenantIdSchema,
   hostId: uuidSchema
 });
 const enrollSchema = z.object({
-  enrollmentToken: z.string().min(1),
+  enrollmentToken: z.string().min(1).max(512),
   hostId: uuidSchema,
   agentVersion: z.string().min(1).max(40).optional()
 });
@@ -260,6 +305,37 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const devWarning = devSharedTokenWarning();
   if (devWarning) console.warn(devWarning);
 
+  // Open fleet streams, per user and in total (see MAX_STREAMS_PER_USER).
+  const streamsByUser = new Map<string, number>();
+  let streamsTotal = 0;
+  const maxStreamsTotal = Number(process.env.MAX_FLEET_STREAMS ?? 500);
+
+  // Alert evaluation after ingest is coalesced: at most one run per tenant
+  // at a time (a tenant that receives more telemetry meanwhile is queued
+  // once, not once per batch), and at most maxConcurrentEvaluations runs in
+  // total, so a burst of batches cannot exhaust the database pool.
+  const maxConcurrentEvaluations = Math.max(1, Number(process.env.MAX_CONCURRENT_EVALUATIONS ?? 2));
+  const evaluationQueued = new Set<string>();
+  const evaluationRunning = new Set<string>();
+  function drainEvaluations(): void {
+    for (const tenantId of evaluationQueued) {
+      if (evaluationRunning.size >= maxConcurrentEvaluations) return;
+      if (evaluationRunning.has(tenantId)) continue;
+      evaluationQueued.delete(tenantId);
+      evaluationRunning.add(tenantId);
+      evaluateTenant(db, tenantId)
+        .catch((error: unknown) => console.error('evaluation_failed', error))
+        .finally(() => {
+          evaluationRunning.delete(tenantId);
+          drainEvaluations();
+        });
+    }
+  }
+  function scheduleEvaluation(tenantId: string): void {
+    evaluationQueued.add(tenantId);
+    drainEvaluations();
+  }
+
   // --- User authentication ---
 
   function parseBearer(req: Request): string | null {
@@ -337,10 +413,53 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     return user;
   }
 
+  /**
+   * Tenant that owns a host id, or null when the host does not exist yet.
+   * Must run before setTenant() in the transaction: once app.tenant_id is
+   * set, row-level security hides other tenants' hosts.
+   */
+  async function hostOwner(client: pg.PoolClient, hostId: string): Promise<string | null> {
+    const found = await client.query('SELECT tenant_id AS "tenantId" FROM hosts WHERE id = $1', [hostId]);
+    return found.rowCount ? (found.rows[0].tenantId as string) : null;
+  }
+
+  /** Current (not cached) check that a user still holds `minRole` in a tenant. */
+  async function stillAuthorized(userId: string, tenantId: string, minRole: Role): Promise<boolean> {
+    const found = await db.query('SELECT role FROM tenant_memberships WHERE user_id = $1 AND tenant_id = $2', [
+      userId,
+      tenantId
+    ]);
+    const role = found.rows[0]?.role as unknown;
+    return isRole(role) && hasRole(role, minRole);
+  }
+
+  const authLimiter = () =>
+    rateLimit({
+      windowMs: 15 * 60 * 1000,
+      limit: 50,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { error: 'too_many_requests' }
+    });
+
   async function issueTokens(client: pg.PoolClient, userId: string, email: string) {
     const accessToken = signJwt(userId, email, jwtSecret);
     const refreshToken = randomToken();
     const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000);
+    // Bound stored sessions per user: drop dead tokens, and revoke the
+    // oldest active ones so at most MAX_ACTIVE_REFRESH_TOKENS remain.
+    await client.query(
+      `DELETE FROM refresh_tokens WHERE user_id = $1 AND (expires_at <= now() OR revoked_at IS NOT NULL)`,
+      [userId]
+    );
+    await client.query(
+      `UPDATE refresh_tokens SET revoked_at = now()
+       WHERE id IN (
+         SELECT id FROM refresh_tokens WHERE user_id = $1 AND revoked_at IS NULL
+         ORDER BY created_at DESC OFFSET $2
+       )`,
+      [userId, MAX_ACTIVE_REFRESH_TOKENS - 1]
+    );
     await client.query(
       `INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)`,
       [userId, sha256Hex(refreshToken), expiresAt]
@@ -389,12 +508,16 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         return;
       }
       const { email, password, tenantId, tenantName, role } = parsed.data;
+      const passwordHash = await hashPasswordAsync(password);
       const client = await db.connect();
       try {
+        // Serialize bootstrap: without the lock two concurrent first
+        // registrations could both become tenant_admin.
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['servitor:bootstrap']);
         const userCount = await client.query('SELECT count(*)::int AS n FROM users');
         if (userCount.rows[0].n === 0) {
           // Bootstrap: the first user becomes tenant_admin of a new tenant.
-          await client.query('BEGIN');
           const tenant = await client.query(
             'INSERT INTO tenants (name) VALUES ($1) RETURNING id',
             [tenantName ?? 'Default tenant']
@@ -402,7 +525,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           const newTenantId = tenant.rows[0].id as string;
           const user = await client.query(
             'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
-            [email, hashPassword(password)]
+            [email, passwordHash]
           );
           await client.query(
             'INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)',
@@ -417,6 +540,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           });
           return;
         }
+        await client.query('ROLLBACK');
         // Registration is closed once users exist; a tenant_admin may add
         // users to their own tenant instead.
         if (!tenantId) {
@@ -430,8 +554,15 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         if (user.rowCount === 0) {
           user = await client.query(
             'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
-            [email, hashPassword(password)]
+            [email, passwordHash]
           );
+        } else {
+          // Never attach an existing account to a tenant on an admin's say
+          // so: the account holder has not authenticated or consented, and
+          // the supplied password would be silently ignored.
+          await client.query('ROLLBACK');
+          res.status(409).json({ error: 'user_exists' });
+          return;
         }
         const userId = user.rows[0].id as string;
         await client.query(
@@ -474,19 +605,21 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         return;
       }
       const { email, password } = parsed.data;
+      // Verify the password before taking a pool connection, and off the
+      // event loop (async scrypt): slow hashing must neither block other
+      // requests nor pin database connections. When the user does not
+      // exist, verify against a dummy hash computed once, so the timing
+      // does not reveal whether the email is registered.
+      const found = await db.query('SELECT id, email, password_hash FROM users WHERE email = $1', [email]);
+      const storedHash = found.rowCount ? (found.rows[0].password_hash as string) : await getDummyPasswordHash();
+      const passwordOk = await verifyPasswordAsync(password, storedHash);
+      if (!found.rowCount || !passwordOk) {
+        res.status(401).json({ error: 'invalid_credentials' });
+        return;
+      }
+      const userId = found.rows[0].id as string;
       const client = await db.connect();
       try {
-        const found = await client.query('SELECT id, email, password_hash FROM users WHERE email = $1', [email]);
-        // Verify against a dummy hash when the user does not exist, so the
-        // timing does not reveal whether the email is registered.
-        const storedHash = found.rowCount
-          ? (found.rows[0].password_hash as string)
-          : hashPassword(randomToken());
-        if (!found.rowCount || !verifyPassword(password, storedHash)) {
-          res.status(401).json({ error: 'invalid_credentials' });
-          return;
-        }
-        const userId = found.rows[0].id as string;
         await client.query('BEGIN');
         const tokens = await issueTokens(client, userId, email);
         const memberships = await client.query(
@@ -515,6 +648,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
 
   app.post(
     '/v1/auth/refresh',
+    authLimiter(),
     asyncHandler(async (req, res) => {
       const parsed = refreshSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -554,6 +688,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
 
   app.post(
     '/v1/auth/logout',
+    authLimiter(),
     asyncHandler(async (req, res) => {
       const parsed = refreshSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -580,6 +715,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       const { tenantId, email, password, role } = parsed.data;
       const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
       if (!admin) return;
+      const passwordHash = await hashPasswordAsync(password);
       const client = await db.connect();
       try {
         await client.query('BEGIN');
@@ -587,8 +723,23 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         if (user.rowCount === 0) {
           user = await client.query(
             'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
-            [email, hashPassword(password)]
+            [email, passwordHash]
           );
+        } else {
+          // An existing account may only have its role changed here when it
+          // is already a member of this tenant. Linking an account that
+          // belongs to someone else (another tenant) would grant it access
+          // without the holder authenticating, and the supplied password
+          // would be silently ignored.
+          const member = await client.query(
+            'SELECT 1 FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2',
+            [tenantId, user.rows[0].id]
+          );
+          if (member.rowCount === 0) {
+            await client.query('ROLLBACK');
+            res.status(409).json({ error: 'user_exists' });
+            return;
+          }
         }
         const userId = user.rows[0].id as string;
         await client.query(
@@ -631,6 +782,12 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       const client = await db.connect();
       try {
         await client.query('BEGIN');
+        const owner = await hostOwner(client, hostId);
+        if (owner && owner !== tenantId) {
+          await client.query('ROLLBACK');
+          res.status(409).json({ error: 'host_unavailable' });
+          return;
+        }
         await setTenant(client, tenantId);
         const created = await client.query(
           `INSERT INTO enrollment_tokens (tenant_id, host_id, token_hash, expires_at, created_by)
@@ -696,7 +853,9 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           res.status(401).json({ error: 'enrollment_expired' });
           return;
         }
-        if (enrollment.hostId && enrollment.hostId !== hostId) {
+        // Tokens are always bound to one host: a token without a host (or for
+        // another host) cannot be used to pick an arbitrary host id.
+        if (!enrollment.hostId || enrollment.hostId !== hostId) {
           await audit(client, {
             tenantId: enrollment.tenantId as string,
             action: 'enrollment_host_mismatch',
@@ -719,17 +878,41 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           return;
         }
         const tenantId = enrollment.tenantId as string;
+        // The host id must be new or already belong to the token's tenant;
+        // otherwise a tenant could take over (and revoke the credential of)
+        // another tenant's host by naming its id.
+        const owner = await hostOwner(client, hostId);
+        if (owner && owner !== tenantId) {
+          await client.query('ROLLBACK');
+          await audit(client, {
+            tenantId,
+            action: 'enrollment_host_tenant_mismatch',
+            subjectType: 'enrollment',
+            subjectId: enrollment.id as string,
+            details: { hostId }
+          }).catch(() => undefined);
+          res.status(403).json({ error: 'enrollment_host_mismatch' });
+          return;
+        }
         await setTenant(client, tenantId);
-        await client.query(
+        const host = await client.query(
           `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at)
            VALUES ($1, $2, $3, now())
-           ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now()`,
+           ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now()
+           WHERE hosts.tenant_id = EXCLUDED.tenant_id
+           RETURNING id`,
           [hostId, tenantId, agentVersion ?? 'unknown']
         );
-        // One active credential per host: revoke any previous one first.
+        if (host.rowCount !== 1) {
+          await client.query('ROLLBACK');
+          res.status(403).json({ error: 'enrollment_host_mismatch' });
+          return;
+        }
+        // One active credential per host: revoke any previous one first
+        // (scoped to the tenant, never another tenant's credential).
         await client.query(
-          'UPDATE agent_credentials SET revoked_at = now() WHERE host_id = $1 AND revoked_at IS NULL',
-          [hostId]
+          'UPDATE agent_credentials SET revoked_at = now() WHERE host_id = $1 AND tenant_id = $2 AND revoked_at IS NULL',
+          [hostId, tenantId]
         );
         const credential = randomToken();
         await client.query(
@@ -916,8 +1099,13 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       const user = await requireTenant(req, res, tenantId, 'read_only_manager');
       if (!user) return;
       const snapshot = await fleetSnapshot(db, tenantId);
+      // Quote every field, and neutralize spreadsheet formulas (CWE-1236):
+      // a text cell starting with = + - @ or a tab/CR is prefixed with a
+      // single quote so Excel/Sheets/LibreOffice treat it as text. Host
+      // names and agent versions are client-controlled, so this matters.
       const esc = (v: string | number | null | undefined): string => {
-        const s = v === null || v === undefined ? '' : String(v);
+        let s = v === null || v === undefined ? '' : String(v);
+        if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
         return `"${s.replace(/"/g, '""')}"`;
       };
       const lines = [
@@ -950,29 +1138,79 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       if (!tenantId) return;
       const user = await requireTenant(req, res, tenantId, 'read_only_manager');
       if (!user) return;
-      // Live subscription: auth is enforced before streaming starts.
-      // Snapshot poll (5 s), not a push feed — see the issue #8 design doc.
+      // The stream may not outlive the access token that opened it.
+      const bearer = parseBearer(req);
+      const tokenPayload = bearer ? verifyJwt(bearer, jwtSecret) : null;
+      if (!tokenPayload) {
+        res.status(401).json({ error: 'unauthorized' });
+        return;
+      }
+      const openForUser = streamsByUser.get(user.id) ?? 0;
+      if (openForUser >= MAX_STREAMS_PER_USER || streamsTotal >= maxStreamsTotal) {
+        res.status(429).json({ error: 'too_many_streams' });
+        return;
+      }
+      streamsByUser.set(user.id, openForUser + 1);
+      streamsTotal += 1;
+
+      // Live subscription: auth is enforced before streaming starts, then
+      // re-checked on every tick. Snapshot poll (5 s), not a push feed —
+      // see the issue #8 design doc.
+      let closed = false;
+      let inFlight = false;
+      let timer: ReturnType<typeof setInterval> | undefined;
+      let expiry: ReturnType<typeof setTimeout> | undefined;
+      // Release everything exactly once, whichever way the stream ends
+      // (client disconnect, socket error, token expiry, revoked access).
+      const cleanup = (): void => {
+        if (closed) return;
+        closed = true;
+        if (timer) clearInterval(timer);
+        if (expiry) clearTimeout(expiry);
+        const remaining = (streamsByUser.get(user.id) ?? 1) - 1;
+        if (remaining > 0) streamsByUser.set(user.id, remaining);
+        else streamsByUser.delete(user.id);
+        streamsTotal = Math.max(0, streamsTotal - 1);
+      };
+      const end = (reason: string): void => {
+        if (closed) return;
+        try {
+          res.write(`event: end\ndata: ${JSON.stringify({ reason })}\n\n`);
+        } catch {
+          // The socket may already be gone.
+        }
+        cleanup();
+        res.end();
+      };
+      // Register before the first await so an early disconnect is not missed.
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive'
       });
-      let closed = false;
       const push = async (): Promise<void> => {
-        if (closed) return;
+        if (closed || inFlight) return; // never overlap slow snapshots
+        inFlight = true;
         try {
+          if (!(await stillAuthorized(user.id, tenantId, 'read_only_manager'))) {
+            end('forbidden');
+            return;
+          }
           const snapshot = await fleetSnapshot(db, tenantId);
-          res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+          if (!closed) res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
         } catch {
           // A failed snapshot must not kill the stream; the next tick retries.
+        } finally {
+          inFlight = false;
         }
       };
+      expiry = setTimeout(() => end('token_expired'), Math.max(0, tokenPayload.exp * 1000 - Date.now()));
+      timer = setInterval(() => void push(), FLEET_STREAM_INTERVAL_MS);
       await push();
-      const timer = setInterval(() => void push(), 5000);
-      req.on('close', () => {
-        closed = true;
-        clearInterval(timer);
-      });
     })
   );
 
@@ -1638,6 +1876,11 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         return;
       }
       const batch = parsed.data;
+      const nowMs = Date.now();
+      if (!batch.metrics.every((m) => observedAtAcceptable(m.observedAt, nowMs))) {
+        res.status(400).json({ error: 'invalid_payload', details: { observedAt: 'out_of_range' } });
+        return;
+      }
       const client = await db.connect();
       try {
         // Authenticate before writing anything.
@@ -1676,15 +1919,27 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         void isDev;
 
         await client.query('BEGIN');
+        // A host id that belongs to another tenant is never written to.
+        const owner = await hostOwner(client, batch.hostId);
+        if (owner && owner !== tenantId) {
+          await client.query('ROLLBACK');
+          res.status(403).json({ error: 'host_mismatch' });
+          return;
+        }
         await setTenant(client, tenantId);
         const host = await client.query(
           `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at)
            VALUES ($1, $2, $3, now())
            ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now()
+           WHERE hosts.tenant_id = EXCLUDED.tenant_id
            RETURNING id`,
           [batch.hostId, tenantId, batch.agentVersion]
         );
-        if (host.rowCount !== 1) throw new Error('Host upsert failed');
+        if (host.rowCount !== 1) {
+          await client.query('ROLLBACK');
+          res.status(403).json({ error: 'host_mismatch' });
+          return;
+        }
         const inserted = await client.query(
           `INSERT INTO metric_batches (batch_id, host_id, sequence)
            VALUES ($1, $2, $3) ON CONFLICT (batch_id) DO NOTHING RETURNING batch_id`,
@@ -1700,10 +1955,9 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           }
         }
         await client.query('COMMIT');
-        // Evaluate alert policies asynchronously: never fail the 202.
-        void evaluateTenant(db, tenantId).catch((error: unknown) =>
-          console.error('evaluation_failed', error)
-        );
+        // Evaluate alert policies asynchronously (coalesced and bounded):
+        // never fail the 202.
+        scheduleEvaluation(tenantId);
         res.status(202).json({ accepted: true, duplicate: inserted.rowCount === 0 });
       } catch (error) {
         await client.query('ROLLBACK').catch(() => undefined);

@@ -25,13 +25,25 @@ var root = "/"
 func Read() []Metric {
 	var metrics []Metric
 	if value, err := cpuPercent(); err == nil {
-		metrics = append(metrics, Metric{"cpu_percent", value, "percent", "proc/stat"})
+		metrics = append(metrics, Metric{"cpu_percent", clampPercent(value), "percent", "proc/stat"})
 	}
 	if value, err := memoryPercent(); err == nil {
-		metrics = append(metrics, Metric{"memory_percent", value, "percent", "proc/meminfo"})
+		metrics = append(metrics, Metric{"memory_percent", clampPercent(value), "percent", "proc/meminfo"})
 	}
 	metrics = append(metrics, temperatures()...)
 	return metrics
+}
+
+// clampPercent keeps a percentage inside [0, 100]; the API rejects values
+// outside that range, and counter quirks can push a reading slightly over.
+func clampPercent(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }
 
 // readCPUTimes returns total and idle jiffies from the aggregate "cpu" line

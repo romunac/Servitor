@@ -5,6 +5,14 @@ type Db = Pick<pg.Pool, 'connect' | 'query'>;
 export const STALE_AFTER_MS = 5 * 60 * 1000;
 export const OFFLINE_AFTER_MS = 30 * 60 * 1000;
 export const SENSOR_WINDOW_MS = 24 * 60 * 60 * 1000;
+/**
+ * Accepted clock skew between an agent and the API. Samples timestamped
+ * further in the future than this are rejected at ingest and ignored by
+ * evaluation, so a forged future timestamp cannot pin the "latest" value.
+ */
+export const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+/** Oldest sample accepted at ingest (covers the agent's offline spool). */
+export const MAX_SAMPLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type HealthState = 'healthy' | 'stale' | 'offline' | 'sensor_missing';
 
@@ -158,20 +166,44 @@ export async function evaluateTenant(db: Db, tenantId: string, now = new Date())
       [tenantId]
     );
     const hosts = await client.query('SELECT id FROM hosts WHERE tenant_id = $1', [tenantId]);
+    const latestAcceptable = new Date(now.getTime() + MAX_FUTURE_SKEW_MS);
+    const oldestAcceptable = new Date(now.getTime() - MAX_SAMPLE_AGE_MS);
     result.policiesEvaluated = policies.rowCount ?? 0;
     result.hostsEvaluated = hosts.rowCount ?? 0;
 
     for (const policyRow of policies.rows as Policy[]) {
-      const policy = policyRow;
+      // Numeric columns can come back from pg as strings; coerce and skip
+      // a policy whose thresholds are not usable numbers.
+      const policy: Policy = {
+        ...policyRow,
+        warningThreshold: Number(policyRow.warningThreshold),
+        criticalThreshold: Number(policyRow.criticalThreshold),
+        sustainedSeconds: Number(policyRow.sustainedSeconds),
+        hysteresis: Number(policyRow.hysteresis)
+      };
+      if (
+        ![policy.warningThreshold, policy.criticalThreshold, policy.sustainedSeconds, policy.hysteresis].every(
+          Number.isFinite
+        ) ||
+        policy.sustainedSeconds < 0
+      ) {
+        continue;
+      }
       for (const host of hosts.rows as { id: string }[]) {
         const hostId = host.id;
+        // Only samples inside the accepted time window count: rows dated in
+        // the future (beyond clock skew) would otherwise stay "latest"
+        // forever and hold an incident open or suppress recovery.
         const samples = await client.query(
           `SELECT value, observed_at AS "observedAt" FROM metric_samples
            WHERE tenant_id = $1 AND host_id = $2 AND name = $3
+             AND observed_at <= $4 AND observed_at >= $5
            ORDER BY observed_at DESC LIMIT 50`,
-          [tenantId, hostId, policy.metric]
+          [tenantId, hostId, policy.metric, latestAcceptable, oldestAcceptable]
         );
-        const rows = samples.rows as Sample[];
+        const rows = (samples.rows as { value: unknown; observedAt: unknown }[])
+          .map((r) => ({ value: Number(r.value), observedAt: new Date(r.observedAt as string | Date) }))
+          .filter((r) => Number.isFinite(r.value) && !Number.isNaN(r.observedAt.getTime())) as Sample[];
         const latest = rows[0];
         const ruleKey = `policy:${policy.id}:${policy.metric}`;
 

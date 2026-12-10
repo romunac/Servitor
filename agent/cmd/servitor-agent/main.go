@@ -37,10 +37,20 @@ type batch struct {
 
 var version = "0.1.0"
 
+// Environment variables that carry secrets. Secrets are never accepted as
+// command-line arguments: argv is world-readable through /proc/<pid>/cmdline
+// and `ps`, and often ends up in shell history and process-accounting logs.
+const (
+	envEnrollToken = "SERVITOR_ENROLL_TOKEN"
+	envAgentToken  = "SERVITOR_AGENT_TOKEN"
+)
+
 func main() {
 	api := flag.String("api", "", "Servitor API base URL")
-	token := flag.String("token", "", "agent bearer token (development fallback only; prefer enrollment)")
-	enrollToken := flag.String("enroll-token", "", "one-time enrollment token (used once, then stored as a credential)")
+	tokenFile := flag.String("token-file", "", "file holding the development agent bearer token (fallback only; prefer enrollment). Also read from $"+envAgentToken)
+	enrollTokenFile := flag.String("enroll-token-file", "", "file holding the one-time enrollment token. Also read from $"+envEnrollToken)
+	legacyToken := flag.String("token", "", "REMOVED: secrets on the command line are visible to other users; use --token-file or $"+envAgentToken)
+	legacyEnrollToken := flag.String("enroll-token", "", "REMOVED: secrets on the command line are visible to other users; use --enroll-token-file or $"+envEnrollToken)
 	credentialFile := flag.String("credential-file", "./data/agent-credential", "file holding the per-agent credential (0600)")
 	hostID := flag.String("host-id", "", "registered host UUID")
 	interval := flag.Duration("interval", 5*time.Second, "sample interval")
@@ -52,8 +62,19 @@ func main() {
 	if *interval < time.Second {
 		log.Fatal("--interval must be at least 1s")
 	}
+	if *legacyToken != "" || *legacyEnrollToken != "" {
+		log.Fatalf("--token and --enroll-token are no longer accepted because command-line arguments are visible to every local user; use --token-file/--enroll-token-file or $%s/$%s", envAgentToken, envEnrollToken)
+	}
+	enrollToken, err := readSecret(*enrollTokenFile, envEnrollToken)
+	if err != nil {
+		log.Fatalf("enrollment token: %v", err)
+	}
+	token, err := readSecret(*tokenFile, envAgentToken)
+	if err != nil {
+		log.Fatalf("agent token: %v", err)
+	}
 	client := &http.Client{Timeout: 4 * time.Second}
-	credential, err := resolveCredential(*api, *enrollToken, *credentialFile, *token, *hostID, client)
+	credential, err := resolveCredential(*api, enrollToken, *credentialFile, token, *hostID, client)
 	if err != nil {
 		log.Fatalf("credential: %v", err)
 	}
@@ -95,10 +116,26 @@ func main() {
 	}
 }
 
+// readSecret returns a secret from a file (preferred) or an environment
+// variable, never from argv. The environment variable is cleared once read
+// so that child processes do not inherit it.
+func readSecret(path, envName string) (string, error) {
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+	value := strings.TrimSpace(os.Getenv(envName))
+	_ = os.Unsetenv(envName)
+	return value, nil
+}
+
 // resolveCredential picks the per-agent credential, in priority order:
-//  1. enrol once with --enroll-token and store the returned credential;
+//  1. enrol once with the enrollment token and store the returned credential;
 //  2. load it from the credential file;
-//  3. fall back to --token (development only; the server rejects it
+//  3. fall back to the development token (development only; the server rejects it
 //     outside development mode).
 //
 // The credential value is never logged.
@@ -113,13 +150,17 @@ func resolveCredential(api, enrollToken, credentialFile, token, hostID string, c
 		}
 		return credential, nil
 	}
-	if stored, err := loadCredential(credentialFile); err == nil && strings.TrimSpace(stored) != "" {
-		return strings.TrimSpace(stored), nil
+	stored, err := loadCredential(credentialFile)
+	if err == nil && stored != "" {
+		return stored, nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
 	}
 	if token != "" {
 		return token, nil
 	}
-	return "", fmt.Errorf("provide --enroll-token, a credential file at %s, or --token (development only)", credentialFile)
+	return "", fmt.Errorf("provide an enrollment token ($%s or --enroll-token-file), a credential file at %s, or a development token ($%s or --token-file)", envEnrollToken, credentialFile, envAgentToken)
 }
 
 // enroll exchanges a single-use enrollment token for a per-agent
@@ -158,16 +199,76 @@ func enroll(api, enrollToken, hostID string, client *http.Client) (string, error
 	return result.Credential, nil
 }
 
-// saveCredential stores the credential with owner-only permissions.
-func saveCredential(path, credential string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+// ensurePrivateDir creates dir with owner-only permissions, and tightens
+// the permissions of a directory that already exists (MkdirAll leaves an
+// existing directory's mode untouched).
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(credential+"\n"), 0600)
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return os.Chmod(dir, 0700)
+	}
+	return nil
+}
+
+// writePrivateFile atomically replaces path with data, readable by the owner
+// only. os.WriteFile applies its mode only when it creates the file, so an
+// existing file with loose permissions (or a pre-planted one) would keep
+// them; writing a fresh temporary file and renaming it over path avoids
+// that and never leaves a partially written file behind.
+func writePrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := ensurePrivateDir(dir); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// saveCredential stores the credential with owner-only permissions.
+func saveCredential(path, credential string) error {
+	return writePrivateFile(path, []byte(credential+"\n"))
 }
 
 // loadCredential reads a credential previously stored by saveCredential.
+// Like ssh with private keys, it refuses a credential file that other users
+// can read or write, or that is not a regular file.
 func loadCredential(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("credential file %s is not a regular file", path)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return "", fmt.Errorf("credential file %s has permissions %o; it must be accessible by its owner only (chmod 600)", path, info.Mode().Perm())
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -194,7 +295,7 @@ func send(api, token string, payload []byte, client *http.Client) error {
 }
 
 func appendBounded(path string, data []byte, limit int64) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
 		return err
 	}
 	info, err := os.Stat(path)
@@ -225,7 +326,7 @@ func flush(api, token, path string, client *http.Client) error {
 	for i, line := range lines {
 		if err := send(api, token, line, client); err != nil {
 			remainder := bytes.Join(lines[i:], []byte("\n"))
-			return os.WriteFile(path, append(remainder, '\n'), 0600)
+			return writePrivateFile(path, append(remainder, '\n'))
 		}
 	}
 	return os.Remove(path)
