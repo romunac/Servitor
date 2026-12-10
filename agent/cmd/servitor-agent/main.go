@@ -45,7 +45,19 @@ func main() {
 	hostID := flag.String("host-id", "", "registered host UUID")
 	interval := flag.Duration("interval", 5*time.Second, "sample interval")
 	spool := flag.String("spool", "./data/spool.jsonl", "bounded offline spool file")
+	showVersion := flag.Bool("version", false, "print the agent version and exit")
+	listSensors := flag.Bool("list-sensors", false, "print discovered temperature sensors as JSON and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
+	if *listSensors {
+		if err := printSensors(os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *api == "" || *hostID == "" {
 		log.Fatal("--api and --host-id are required")
 	}
@@ -93,6 +105,26 @@ func main() {
 			log.Print("agent runtime stats unavailable")
 		}
 	}
+}
+
+// printSensors writes the temperature sensor discovery report: every
+// candidate input with its status, so a host with no usable sensor shows
+// "sensors": [] rather than a reading.
+func printSensors(w io.Writer) error {
+	sensors := collect.DiscoverTemperatures()
+	ok := 0
+	for _, s := range sensors {
+		if s.Status == "ok" {
+			ok++
+		}
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(struct {
+		AgentVersion string                 `json:"agentVersion"`
+		Usable       int                    `json:"usableSensors"`
+		Sensors      []collect.SensorReport `json:"sensors"`
+	}{version, ok, append([]collect.SensorReport{}, sensors...)})
 }
 
 // resolveCredential picks the per-agent credential, in priority order:

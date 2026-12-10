@@ -7,6 +7,7 @@ warmup_seconds="${BENCHMARK_WARMUP_SECONDS:-60}"
 duration_seconds="${BENCHMARK_DURATION_SECONDS:-300}"
 interval="${BENCHMARK_INTERVAL:-1s}"
 host_class="${BENCHMARK_HOST_CLASS:-unspecified}"
+notes="${BENCHMARK_NOTES:-}"
 temp_dir="$(mktemp -d)"
 agent_pid=""
 stub_pid=""
@@ -107,6 +108,7 @@ kill -0 "$agent_pid" 2>/dev/null || {
 }
 
 ticks_per_second="$(getconf CLK_TCK)"
+started_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 cpu_start="$(awk -v ticks="$ticks_per_second" '{ print ($14 + $15) / ticks }' "/proc/$agent_pid/stat")"
 start_time="$(date +%s)"
 rss_total_kib=0
@@ -144,6 +146,19 @@ rss_peak_mib="$(awk -v peak="$rss_peak_kib" \
   'BEGIN { printf "%.2f", peak / 1024 }')"
 
 printf 'host_class=%s\n' "$host_class"
+printf 'started_utc=%s\n' "$started_utc"
+printf 'finished_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# A physical-host result needs virtualization=none. CI runners, VMs and
+# containers are recorded as such and are not physical-host evidence.
+if command -v systemd-detect-virt >/dev/null 2>&1; then
+  printf 'virtualization=%s\n' "$(systemd-detect-virt 2>/dev/null || true)"
+else
+  printf 'virtualization=unknown\n'
+fi
+if [[ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
+  printf 'cpu_governor=%s\n' "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+fi
+printf 'load_average_1_5_15=%s\n' "$(cut -d' ' -f1-3 /proc/loadavg)"
 printf 'kernel=%s\n' "$(uname -sr)"
 if [[ -r /etc/os-release ]]; then
   . /etc/os-release
@@ -161,6 +176,8 @@ for sensor in /sys/class/hwmon/hwmon*/temp*_input /sys/class/thermal/thermal_zon
 done
 printf 'temperature_sensors=%s\n' "$sensor_count"
 printf 'agent_commit=%s\n' "$(git -C "$repo_root" rev-parse HEAD)"
+printf 'agent_version=%s\n' "$("$temp_dir/servitor-agent" --version)"
+printf 'notes=%s\n' "$notes"
 printf 'go_version=%s\n' "$(go version)"
 printf 'interval=%s\n' "$interval"
 printf 'warmup_seconds=%s\n' "$warmup_seconds"
