@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual, type ScryptOptions } from 'node:crypto';
 
 // Pure, dependency-free auth helpers for issue #7. No secrets are logged
 // here; callers must never put tokens or password hashes in audit details
@@ -62,18 +62,69 @@ export function hashPassword(password: string): string {
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('base64')}$${key.toString('base64')}`;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
+// Upper bounds for scrypt parameters read back from a stored hash, so a
+// tampered row cannot make verification allocate unbounded memory.
+const SCRYPT_MAX_N = 1 << 20;
+const SCRYPT_MAX_R = 32;
+const SCRYPT_MAX_P = 16;
+const SCRYPT_MAXMEM = 256 * 1024 * 1024;
+
+function scryptAsync(password: string, salt: Buffer, keylen: number, options: ScryptOptions): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, keylen, options, (error, key) => (error ? reject(error) : resolve(key)));
+  });
+}
+
+function parseStoredHash(stored: string): { n: number; r: number; p: number; salt: Buffer; key: Buffer } | null {
   const parts = stored.split('$');
-  if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
-  const [, n, r, p, saltB64, keyB64] = parts;
+  if (parts.length !== 6 || parts[0] !== 'scrypt') return null;
+  const n = Number(parts[1]);
+  const r = Number(parts[2]);
+  const p = Number(parts[3]);
+  if (![n, r, p].every(Number.isSafeInteger)) return null;
+  if (n < 2 || n > SCRYPT_MAX_N || (n & (n - 1)) !== 0) return null;
+  if (r < 1 || r > SCRYPT_MAX_R || p < 1 || p > SCRYPT_MAX_P) return null;
+  return { n, r, p, salt: Buffer.from(parts[4], 'base64'), key: Buffer.from(parts[5], 'base64') };
+}
+
+/**
+ * Async scrypt hash: runs on the libuv thread pool instead of blocking the
+ * event loop for every request (use this in request handlers).
+ */
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = randomBytes(16);
+  const key = await scryptAsync(password, salt, SCRYPT_KEYLEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('base64')}$${key.toString('base64')}`;
+}
+
+/** Async counterpart of verifyPassword (non-blocking). */
+export async function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  const parsed = parseStoredHash(stored);
+  if (!parsed) return false;
   try {
-    const key = scryptSync(password, Buffer.from(saltB64, 'base64'), SCRYPT_KEYLEN, {
-      N: Number(n),
-      r: Number(r),
-      p: Number(p)
+    const key = await scryptAsync(password, parsed.salt, SCRYPT_KEYLEN, {
+      N: parsed.n,
+      r: parsed.r,
+      p: parsed.p,
+      maxmem: SCRYPT_MAXMEM
     });
-    const expected = Buffer.from(keyB64, 'base64');
-    return key.length === expected.length && timingSafeEqual(key, expected);
+    return key.length === parsed.key.length && timingSafeEqual(key, parsed.key);
+  } catch {
+    return false;
+  }
+}
+
+export function verifyPassword(password: string, stored: string): boolean {
+  const parsed = parseStoredHash(stored);
+  if (!parsed) return false;
+  try {
+    const key = scryptSync(password, parsed.salt, SCRYPT_KEYLEN, {
+      N: parsed.n,
+      r: parsed.r,
+      p: parsed.p,
+      maxmem: SCRYPT_MAXMEM
+    });
+    return key.length === parsed.key.length && timingSafeEqual(key, parsed.key);
   } catch {
     return false;
   }

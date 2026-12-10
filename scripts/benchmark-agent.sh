@@ -86,9 +86,8 @@ fi
 
 (
   cd "$agent_dir"
-  exec "$temp_dir/servitor-agent" \
+  SERVITOR_AGENT_TOKEN=benchmark-only exec "$temp_dir/servitor-agent" \
     --api "http://127.0.0.1:$port" \
-    --token benchmark-only \
     --host-id 00000000-0000-4000-8000-000000000030 \
     --interval "$interval" \
     --spool "$temp_dir/spool.jsonl"
