@@ -16,9 +16,9 @@ Candidate physical benchmark profiles are listed in [the agent benchmark procedu
 
 | Metric | Linux source | Current behavior | Evidence status |
 |---|---|---|---|
-| CPU utilization | `/proc/stat` | Reads aggregate CPU counters and computes a sample over a short interval. | Implemented; hardware/profile performance not measured. |
+| CPU utilization | `/proc/stat` | Reads aggregate CPU counters and computes a sample over a short interval. `guest` and `guest_nice` are excluded from the total because the kernel already counts them in `user` and `nice`. | Implemented; hardware/profile performance not measured. |
 | Memory utilization | `/proc/meminfo` | Uses `MemTotal` and `MemAvailable`. | Implemented; hardware/profile performance not measured. |
-| Temperature | `/sys/class/hwmon/hwmon*/temp*_input` and `/sys/class/thermal/thermal_zone*/temp` | Reads available values, converts millidegrees Celsius, and drops values outside -40..200 C. It does not identify sensor meaning or apply hardware-specific thresholds. | Implemented; sensor/vendor compatibility not validated. |
+| Temperature | `/sys/class/hwmon/hwmon*/temp*_input` and `/sys/class/thermal/thermal_zone*/temp` | Reads available values, converts millidegrees Celsius, and drops values outside -40..200 C. Each reading's `source` names one sensor: `hwmonN/<chip name>/<kernel label or tempN>` (for example `hwmon0/coretemp/Core 0`) or `thermal_zoneN/<type>`. `hwmonN` numbering can change across reboots, so compare the chip name and label rather than the number. It does not interpret sensor meaning or apply hardware-specific thresholds. | Implemented; sensor/vendor compatibility not validated. |
 
 No sensor is guaranteed to be present or enabled. Missing temperature inputs must be reported as unavailable; they must not be interpreted as a safe temperature. Alert policies are operational aids and do not replace hardware thermal protection.
 

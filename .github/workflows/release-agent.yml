@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: 1.22.x
+          go-version: 1.26.x
           cache-dependency-path: agent/go.mod
       - name: Build reproducible Linux package
         env:
@@ -33,7 +33,7 @@ jobs:
           mkdir -p dist
           printf '%s\n' "$VERSION" > dist/VERSION
           (cd agent && go build -trimpath -buildvcs=false \
-            -ldflags "-s -w -X github.com/servitor/agent/cmd/servitor-agent.version=${VERSION}" \
+            -ldflags "-s -w -X main.version=${VERSION}" \
             -o ../dist/servitor-agent ./cmd/servitor-agent)
           touch -d "@${SOURCE_DATE_EPOCH}" dist/VERSION dist/servitor-agent
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \

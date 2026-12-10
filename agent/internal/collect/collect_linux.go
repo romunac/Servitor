@@ -18,6 +18,10 @@ type Metric struct {
 	Source string
 }
 
+// root is the filesystem root the collectors read from. Tests point it at a
+// fake /proc and /sys tree.
+var root = "/"
+
 func Read() []Metric {
 	var metrics []Metric
 	if value, err := cpuPercent(); err == nil {
@@ -42,52 +46,72 @@ func clampPercent(v float64) float64 {
 	return v
 }
 
-func cpuPercent() (float64, error) {
-	read := func() (uint64, uint64, error) {
-		f, err := os.Open("/proc/stat")
-		if err != nil {
-			return 0, 0, err
-		}
-		defer f.Close()
-		s := bufio.NewScanner(f)
-		if !s.Scan() {
+// readCPUTimes returns total and idle jiffies from the aggregate "cpu" line
+// of /proc/stat.
+func readCPUTimes() (total, idle uint64, err error) {
+	f, err := os.Open(filepath.Join(root, "proc/stat"))
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	s := bufio.NewScanner(f)
+	if !s.Scan() {
+		if s.Err() != nil {
 			return 0, 0, s.Err()
 		}
-		fields := strings.Fields(s.Text())
-		if len(fields) < 5 {
-			return 0, 0, os.ErrInvalid
-		}
-		var total, idle uint64
-		for i, field := range fields[1:] {
-			n, e := strconv.ParseUint(field, 10, 64)
-			if e != nil {
-				return 0, 0, e
-			}
-			total += n
-			if i == 3 || i == 4 {
-				idle += n
-			}
-		}
-		return total, idle, nil
+		return 0, 0, os.ErrInvalid
 	}
-	t1, i1, err := read()
+	return parseCPULine(s.Text())
+}
+
+// parseCPULine parses "cpu user nice system idle iowait irq softirq steal
+// guest guest_nice". The kernel already counts guest and guest_nice inside
+// user and nice, so they are left out of the total to avoid counting them
+// twice on hosts that run virtual machines.
+func parseCPULine(line string) (total, idle uint64, err error) {
+	fields := strings.Fields(line)
+	if len(fields) < 5 || fields[0] != "cpu" {
+		return 0, 0, os.ErrInvalid
+	}
+	for i, field := range fields[1:] {
+		if i >= 8 { // guest, guest_nice
+			break
+		}
+		n, e := strconv.ParseUint(field, 10, 64)
+		if e != nil {
+			return 0, 0, e
+		}
+		total += n
+		if i == 3 || i == 4 { // idle, iowait
+			idle += n
+		}
+	}
+	return total, idle, nil
+}
+
+func cpuPercent() (float64, error) {
+	t1, i1, err := readCPUTimes()
 	if err != nil {
 		return 0, err
 	}
 	time.Sleep(100 * time.Millisecond)
-	t2, i2, err := read()
+	t2, i2, err := readCPUTimes()
 	if err != nil {
 		return 0, err
 	}
-	dt, di := float64(t2-t1), float64(i2-i1)
-	if dt <= 0 {
+	return busyPercent(t1, i1, t2, i2)
+}
+
+func busyPercent(t1, i1, t2, i2 uint64) (float64, error) {
+	if t2 <= t1 || i2 < i1 {
 		return 0, os.ErrInvalid
 	}
+	dt, di := float64(t2-t1), float64(i2-i1)
 	return 100 * (dt - di) / dt, nil
 }
 
 func memoryPercent() (float64, error) {
-	f, err := os.Open("/proc/meminfo")
+	f, err := os.Open(filepath.Join(root, "proc/meminfo"))
 	if err != nil {
 		return 0, err
 	}
@@ -112,23 +136,78 @@ func memoryPercent() (float64, error) {
 
 func temperatures() []Metric {
 	var out []Metric
-	paths, _ := filepath.Glob("/sys/class/hwmon/hwmon*/temp*_input")
-	zones, _ := filepath.Glob("/sys/class/thermal/thermal_zone*/temp")
-	paths = append(paths, zones...)
-	for _, path := range paths {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			continue
+	inputs, _ := filepath.Glob(filepath.Join(root, "sys/class/hwmon/hwmon*/temp*_input"))
+	for _, path := range inputs {
+		if c, ok := readMillidegrees(path); ok {
+			out = append(out, Metric{"temperature_c", c, "celsius", hwmonSource(path)})
 		}
-		raw, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
-		if err != nil {
-			continue
+	}
+	zones, _ := filepath.Glob(filepath.Join(root, "sys/class/thermal/thermal_zone*/temp"))
+	for _, path := range zones {
+		if c, ok := readMillidegrees(path); ok {
+			out = append(out, Metric{"temperature_c", c, "celsius", thermalZoneSource(path)})
 		}
-		c := raw / 1000
-		if c < -40 || c > 200 {
-			continue
-		}
-		out = append(out, Metric{"temperature_c", c, "celsius", filepath.Base(filepath.Dir(path))})
 	}
 	return out
+}
+
+func readMillidegrees(path string) (float64, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	raw, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
+	if err != nil {
+		return 0, false
+	}
+	c := raw / 1000
+	if c < -40 || c > 200 {
+		return 0, false
+	}
+	return c, true
+}
+
+// hwmonSource names one sensor of a hwmon chip, e.g. "hwmon1/coretemp/Core 0".
+// Several temp*_input files share a chip, so the chip alone cannot tell them
+// apart. The kernel's label is used where it exists, else the sensor's file
+// stem ("temp2").
+func hwmonSource(inputPath string) string {
+	dir := filepath.Dir(inputPath)
+	sensor := strings.TrimSuffix(filepath.Base(inputPath), "_input")
+	if label := readTrimmed(filepath.Join(dir, sensor+"_label")); label != "" {
+		sensor = label
+	}
+	parts := []string{filepath.Base(dir)}
+	if chip := readTrimmed(filepath.Join(dir, "name")); chip != "" {
+		parts = append(parts, chip)
+	}
+	return limit(strings.Join(append(parts, sensor), "/"))
+}
+
+// thermalZoneSource names a thermal zone with its type, e.g.
+// "thermal_zone0/x86_pkg_temp".
+func thermalZoneSource(tempPath string) string {
+	dir := filepath.Dir(tempPath)
+	source := filepath.Base(dir)
+	if kind := readTrimmed(filepath.Join(dir, "type")); kind != "" {
+		source += "/" + kind
+	}
+	return limit(source)
+}
+
+func readTrimmed(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// limit keeps a source within the API's 100-character limit.
+func limit(s string) string {
+	const max = 100
+	if len(s) <= max {
+		return s
+	}
+	return s[:max]
 }
