@@ -15,7 +15,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "dotenv": "^16.4.7",
+    "dotenv": "^18.0.10",
     "express": "^5.1.0",
     "express-rate-limit": "^8.7.5",
     "nodemailer": "^10.6.6",
