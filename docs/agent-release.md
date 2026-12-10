@@ -22,7 +22,34 @@ sudo bash scripts/install-agent.sh install v0.2.0
 /opt/servitor-agent/current --api https://api.example.invalid --host-id <host-uuid>
 ```
 
-Configure the actual service manager to use `/opt/servitor-agent/current` and the normal protected enrollment/credential-file flow. The repository does not yet ship a systemd unit or production service configuration. Do not put enrollment tokens or agent credentials in command history or unit files.
+Use the hardened systemd unit in `deploy/systemd/servitor-agent.service`. It runs `/opt/servitor-agent/current` as the `servitor-agent` user and keeps the credential and offline spool in `/var/lib/servitor-agent`, outside the release directories, so upgrades and rollbacks never touch them. Settings go in `/etc/servitor-agent/agent.env` (`SERVITOR_API`, `SERVITOR_HOST_ID`).
+
+```sh
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin servitor-agent
+sudo install -m 0644 deploy/systemd/servitor-agent.service /etc/systemd/system/
+sudo install -d -m 0750 /etc/servitor-agent
+printf 'SERVITOR_API=https://api.example.invalid\nSERVITOR_HOST_ID=<host-uuid>\n' | sudo tee /etc/servitor-agent/agent.env
+sudo install -d -o servitor-agent -g servitor-agent -m 0700 /var/lib/servitor-agent
+# Enroll once, in the foreground, as the service user. Paste the one-time token at the
+# prompt (it stays out of shell history), then stop the agent with Ctrl-C once
+# /var/lib/servitor-agent/agent-credential exists.
+read -rsp 'Enrollment token: ' ENROLL; echo
+sudo -u servitor-agent /opt/servitor-agent/current --api https://api.example.invalid --host-id <host-uuid> \
+  --enroll-token "$ENROLL" --credential-file /var/lib/servitor-agent/agent-credential \
+  --spool /var/lib/servitor-agent/spool.jsonl
+unset ENROLL
+sudo systemctl daemon-reload && sudo systemctl enable --now servitor-agent
+```
+
+Do not put enrollment tokens or agent credentials in command history or unit files.
+
+For hosts without GitHub access, download the package and `SHA256SUMS` elsewhere and use `install-file`. The checksum is always verified, and provenance too when `gh` is available:
+
+```sh
+sudo bash scripts/install-agent.sh install-file v0.2.0 servitor-agent-v0.2.0-linux-amd64.tar.gz SHA256SUMS
+```
+
+`install-agent.sh current` prints the active version and `list` lists the installed ones. Activation refuses a binary that does not report the requested version (`--version`).
 
 ## Roll back
 
@@ -32,8 +59,40 @@ Use a previously installed version. Activation validates that the release binary
 sudo bash scripts/install-agent.sh activate v0.1.0
 ```
 
-Restart the agent using the deployment's service manager and verify telemetry/health after the switch. Keep at least one known-good release installed until the rollback is verified.
+Then `sudo systemctl restart servitor-agent`, and verify: `/opt/servitor-agent/current --version`, `systemctl status servitor-agent`, and the host's `lastSeenAt`/`agentVersion` in the fleet view. Keep at least one known-good release installed until the rollback is verified.
+
+## Upgrade and rollback drill
+
+`scripts/agent-upgrade-rollback-drill.sh` performs install → API outage (agent spools) → upgrade → spool drains → rollback → refused activation of a broken release, all through `install-agent.sh`. After each step it checks that:
+
+- the active binary reports the expected version and sends telemetry;
+- the credential file is byte-identical, mode 0600, and is the credential the agent presents;
+- the agent arguments are unchanged;
+- every batch spooled before the upgrade is delivered afterwards, with its original `agentVersion`.
+
+```sh
+bash scripts/agent-upgrade-rollback-drill.sh                       # two locally built versions (runs in CI)
+DRILL_MODE=release DRILL_FROM=v0.2.0-rc.1 DRILL_TO=v0.2.0-rc.2 \
+  DRILL_PACKAGE_DIR=./downloaded-assets bash scripts/agent-upgrade-rollback-drill.sh   # published assets
+```
+
+**Checklist for an installed host** (the drill runs the agent as a child process; on a real host, use the service):
+
+1. Record the host profile (`scripts/collect-host-evidence.sh` output), the two release tags, and the artifact checksums.
+2. `install v_old`, then `systemctl restart`. Confirm telemetry arrives with `agentVersion=v_old`, and note `sha256sum /var/lib/servitor-agent/agent-credential`.
+3. Block the API (for example with a firewall rule) for at least two intervals, and confirm `/var/lib/servitor-agent/spool.jsonl` grows.
+4. `install v_new`, then `systemctl restart`, then unblock the API. Confirm `agentVersion=v_new`, that the spool drains, that the spooled batches appear, and that the credential hash is unchanged.
+5. `activate v_old`, then `systemctl restart`. Confirm `agentVersion=v_old`, health, and the credential hash.
+6. Record each command, the times and the outcome in the table below, along with any failure and how it was recovered.
+
+| Date (UTC) | Mode | Host | From → to | Result |
+|---|---|---|---|---|
+| 2026-12-10 | `local` drill (development container, amd64; not a supported-host run) | Ubuntu 24.04 container | v0.0.1-drill.1 → v0.0.1-drill.2 → rollback | Passed: 3 spooled batches delivered after upgrade, credential and config unchanged, broken release refused |
+
+### Found during the drill work
+
+The release workflow injected the version with `-X github.com/servitor/agent/cmd/servitor-agent.version=…`. Go ignores that for a `main` package, so released binaries would have reported `0.1.0`. It now uses `-X main.version=…`, and the workflow fails if the built binary does not report the tag.
 
 ## Release limitations
 
-The workflow is configured for reproducible Go builds and to publish checksums and provenance. The first release run, installed-host verification, signed package verification from a clean customer environment, and update/rollback drills remain unverified until performed and recorded. A GitHub-hosted CI build is not hardware compatibility evidence.
+The workflow is configured for reproducible Go builds and to publish checksums and provenance. **No release has been published yet.** The first release run, installed-host verification on a supported host, provenance verification from a clean customer environment, and a `release`-mode drill on an installed host remain open (#18). A GitHub-hosted CI build, or the local drill, is not hardware compatibility evidence.

@@ -33,8 +33,11 @@ jobs:
           mkdir -p dist
           printf '%s\n' "$VERSION" > dist/VERSION
           (cd agent && go build -trimpath -buildvcs=false \
-            -ldflags "-s -w -X github.com/servitor/agent/cmd/servitor-agent.version=${VERSION}" \
+            -ldflags "-s -w -X main.version=${VERSION}" \
             -o ../dist/servitor-agent ./cmd/servitor-agent)
+          if [[ "$GOARCH" == "amd64" ]]; then
+            test "$(dist/servitor-agent --version)" = "$VERSION"
+          fi
           touch -d "@${SOURCE_DATE_EPOCH}" dist/VERSION dist/servitor-agent
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
             -C dist -cf - VERSION servitor-agent | gzip -n > "dist/${package}"

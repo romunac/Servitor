@@ -1,0 +1,53 @@
+# Servitor agent service unit (issue #18).
+# Install: copy to /etc/systemd/system/, create /etc/servitor-agent/agent.env
+# (mode 0640, root:servitor-agent) with SERVITOR_API and SERVITOR_HOST_ID,
+# then: systemctl daemon-reload && systemctl enable --now servitor-agent
+#
+# Upgrades and rollbacks switch /opt/servitor-agent/current (see
+# scripts/install-agent.sh) and then restart this unit. The credential and
+# the offline spool live in /var/lib/servitor-agent, outside the release
+# directories, so they survive both. Enroll once by hand (see
+# docs/agent-release.md); never put an enrollment token in this file.
+
+[Unit]
+Description=Servitor telemetry agent
+Documentation=https://github.com/romunac/Servitor/blob/main/docs/agent-release.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=servitor-agent
+Group=servitor-agent
+EnvironmentFile=/etc/servitor-agent/agent.env
+ExecStart=/opt/servitor-agent/current --api ${SERVITOR_API} --host-id ${SERVITOR_HOST_ID} \
+  --credential-file /var/lib/servitor-agent/agent-credential \
+  --spool /var/lib/servitor-agent/spool.jsonl
+StateDirectory=servitor-agent
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5s
+
+# Hardening: the agent only reads /proc and /sys and writes its state dir.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=128M
+CPUQuota=10%
+
+[Install]
+WantedBy=multi-user.target
