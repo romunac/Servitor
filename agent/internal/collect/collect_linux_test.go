@@ -8,46 +8,140 @@ import (
 	"testing"
 )
 
-func write(t *testing.T, path, content string) {
+func fakeRoot(t *testing.T, files map[string]string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := t.TempDir()
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := root
+	root = dir
+	t.Cleanup(func() { root = old })
+}
+
+func TestParseCPULineExcludesGuestTime(t *testing.T) {
+	// user nice system idle iowait irq softirq steal guest guest_nice
+	total, idle, err := parseCPULine("cpu  100 0 50 800 50 0 0 0 90 10")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
+	if total != 1000 {
+		t.Fatalf("total = %d, want 1000 (guest time must not be counted twice)", total)
+	}
+	if idle != 850 {
+		t.Fatalf("idle = %d, want 850", idle)
 	}
 }
 
-func withSysRoot(t *testing.T) string {
-	t.Helper()
-	root := t.TempDir()
-	old := sysRoot
-	sysRoot = root
-	t.Cleanup(func() { sysRoot = old })
-	return root
+func TestParseCPULineRejectsBadInput(t *testing.T) {
+	for _, line := range []string{"", "cpu 1 2", "intr 1 2 3 4 5", "cpu 1 x 3 4 5"} {
+		if _, _, err := parseCPULine(line); err == nil {
+			t.Errorf("parseCPULine(%q) succeeded, want error", line)
+		}
+	}
 }
 
-func TestDiscoverTemperaturesStatusesAndSources(t *testing.T) {
-	root := withSysRoot(t)
-	hw := filepath.Join(root, "sys/class/hwmon/hwmon1")
-	write(t, filepath.Join(hw, "name"), "coretemp\n")
-	write(t, filepath.Join(hw, "temp1_input"), "45000\n")
-	write(t, filepath.Join(hw, "temp1_label"), "Package id 0\n")
-	write(t, filepath.Join(hw, "temp2_input"), "garbage\n")
-	write(t, filepath.Join(hw, "temp3_input"), "-273150\n")                      // disconnected probe
-	if err := os.MkdirAll(filepath.Join(hw, "temp4_input"), 0o755); err != nil { // read error
+func TestBusyPercent(t *testing.T) {
+	got, err := busyPercent(1000, 800, 1200, 950)
+	if err != nil {
 		t.Fatal(err)
 	}
-	tz := filepath.Join(root, "sys/class/thermal/thermal_zone0")
-	write(t, filepath.Join(tz, "type"), "acpitz\n")
-	write(t, filepath.Join(tz, "temp"), "27800\n")
+	if got != 25 {
+		t.Fatalf("busy = %v, want 25", got)
+	}
+	if _, err := busyPercent(1000, 800, 1000, 800); err == nil {
+		t.Fatal("no elapsed time should be an error")
+	}
+}
+
+func TestMemoryPercent(t *testing.T) {
+	fakeRoot(t, map[string]string{
+		"proc/meminfo": "MemTotal:       1000 kB\nMemFree:         100 kB\nMemAvailable:    250 kB\n",
+	})
+	got, err := memoryPercent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 75 {
+		t.Fatalf("memory = %v, want 75", got)
+	}
+}
+
+func TestTemperaturesGiveEachSensorItsOwnSource(t *testing.T) {
+	fakeRoot(t, map[string]string{
+		"sys/class/hwmon/hwmon0/name":          "coretemp\n",
+		"sys/class/hwmon/hwmon0/temp1_input":   "55000\n",
+		"sys/class/hwmon/hwmon0/temp1_label":   "Package id 0\n",
+		"sys/class/hwmon/hwmon0/temp2_input":   "52000\n",
+		"sys/class/hwmon/hwmon0/temp2_label":   "Core 0\n",
+		"sys/class/hwmon/hwmon1/temp1_input":   "40500\n",  // no name, no label
+		"sys/class/hwmon/hwmon1/temp2_input":   "999999\n", // out of range: dropped
+		"sys/class/thermal/thermal_zone0/temp": "48000\n",
+		"sys/class/thermal/thermal_zone0/type": "x86_pkg_temp\n",
+	})
+	got := map[string]float64{}
+	for _, m := range temperatures() {
+		if m.Name != "temperature_c" || m.Unit != "celsius" {
+			t.Fatalf("unexpected metric %+v", m)
+		}
+		if _, dup := got[m.Source]; dup {
+			t.Fatalf("duplicate source %q", m.Source)
+		}
+		got[m.Source] = m.Value
+	}
+	want := map[string]float64{
+		"hwmon0/coretemp/Package id 0": 55,
+		"hwmon0/coretemp/Core 0":       52,
+		"hwmon1/temp1":                 40.5,
+		"thermal_zone0/x86_pkg_temp":   48,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for source, value := range want {
+		if got[source] != value {
+			t.Errorf("source %q = %v, want %v (all: %v)", source, got[source], value, got)
+		}
+	}
+}
+
+func TestLimitKeepsSourceWithinAPIBound(t *testing.T) {
+	long := make([]byte, 150)
+	for i := range long {
+		long[i] = 'a'
+	}
+	if n := len(limit(string(long))); n != 100 {
+		t.Fatalf("len = %d, want 100", n)
+	}
+}
+
+func TestDiscoverTemperaturesReportsEveryInputWithStatus(t *testing.T) {
+	fakeRoot(t, map[string]string{
+		"sys/class/hwmon/hwmon1/name":          "coretemp\n",
+		"sys/class/hwmon/hwmon1/temp1_input":   "45000\n",
+		"sys/class/hwmon/hwmon1/temp1_label":   "Package id 0\n",
+		"sys/class/hwmon/hwmon1/temp2_input":   "garbage\n",
+		"sys/class/hwmon/hwmon1/temp3_input":   "-273150\n", // disconnected probe
+		"sys/class/thermal/thermal_zone0/type": "acpitz\n",
+		"sys/class/thermal/thermal_zone0/temp": "27800\n",
+	})
+	// A directory where a file is expected cannot be read.
+	if err := os.MkdirAll(filepath.Join(root, "sys/class/hwmon/hwmon1/temp4_input"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	got := map[string]SensorReport{}
 	for _, r := range DiscoverTemperatures() {
 		got[filepath.Base(r.Path)+"@"+r.Kind] = r
 	}
 	cases := []struct{ key, status, source string }{
-		{"temp1_input@hwmon", "ok", "hwmon1/coretemp/temp1:Package id 0"},
+		{"temp1_input@hwmon", "ok", "hwmon1/coretemp/Package id 0"},
 		{"temp2_input@hwmon", "parse_error", "hwmon1/coretemp/temp2"},
 		{"temp3_input@hwmon", "out_of_range", "hwmon1/coretemp/temp3"},
 		{"temp4_input@hwmon", "unreadable", "hwmon1/coretemp/temp4"},
@@ -65,15 +159,16 @@ func TestDiscoverTemperaturesStatusesAndSources(t *testing.T) {
 	if v := got["temp1_input@hwmon"].Value; v == nil || *v != 45 {
 		t.Errorf("temp1 value = %v, want 45", v)
 	}
-
-	metrics := temperatures()
-	if len(metrics) != 2 {
-		t.Fatalf("temperatures() = %+v, want only the two ok sensors", metrics)
+	if r := got["temp1_input@hwmon"]; r.Chip != "coretemp" || r.Label != "Package id 0" {
+		t.Errorf("temp1 chip/label = %q/%q", r.Chip, r.Label)
+	}
+	if m := temperatures(); len(m) != 2 {
+		t.Fatalf("temperatures() = %+v, want only the two ok sensors", m)
 	}
 }
 
 func TestNoSensorsIsReportedAsEmptyNotZero(t *testing.T) {
-	withSysRoot(t)
+	fakeRoot(t, map[string]string{})
 	if r := DiscoverTemperatures(); len(r) != 0 {
 		t.Fatalf("DiscoverTemperatures() = %+v, want none", r)
 	}

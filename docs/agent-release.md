@@ -2,7 +2,7 @@
 
 ## Release artifacts
 
-Push a version tag such as `v0.2.0` to run `.github/workflows/release-agent.yml`. The workflow is configured to build versioned Linux amd64 and arm64 tarballs with Go 1.22, emit `SHA256SUMS`, create a GitHub Release, and attach GitHub build provenance attestations. No release artifact exists until this workflow has completed for a tag.
+Push a version tag such as `v0.2.0` to run `.github/workflows/release-agent.yml`. The workflow is configured to build versioned Linux amd64 and arm64 tarballs with Go 1.26, emit `SHA256SUMS`, create a GitHub Release, and attach GitHub build provenance attestations. No release artifact exists until this workflow has completed for a tag.
 
 Each package contains `servitor-agent` and a `VERSION` file. The binary reports the tag as its agent version. Verify a downloaded artifact and its provenance before installation:
 
@@ -33,11 +33,12 @@ sudo install -d -o servitor-agent -g servitor-agent -m 0700 /var/lib/servitor-ag
 # Enroll once, in the foreground, as the service user. Paste the one-time token at the
 # prompt (it stays out of shell history), then stop the agent with Ctrl-C once
 # /var/lib/servitor-agent/agent-credential exists.
-read -rsp 'Enrollment token: ' ENROLL; echo
-sudo -u servitor-agent /opt/servitor-agent/current --api https://api.example.invalid --host-id <host-uuid> \
-  --enroll-token "$ENROLL" --credential-file /var/lib/servitor-agent/agent-credential \
-  --spool /var/lib/servitor-agent/spool.jsonl
-unset ENROLL
+# The token travels in the environment, never on the command line (argv is visible to every user).
+read -rsp 'Enrollment token: ' SERVITOR_ENROLL_TOKEN; echo; export SERVITOR_ENROLL_TOKEN
+sudo --preserve-env=SERVITOR_ENROLL_TOKEN -u servitor-agent /opt/servitor-agent/current \
+  --api https://api.example.invalid --host-id <host-uuid> \
+  --credential-file /var/lib/servitor-agent/agent-credential --spool /var/lib/servitor-agent/spool.jsonl
+unset SERVITOR_ENROLL_TOKEN
 sudo systemctl daemon-reload && sudo systemctl enable --now servitor-agent
 ```
 

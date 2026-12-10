@@ -60,10 +60,10 @@ Requirements: Node.js 20+, npm, Go 1.22+, and Docker Compose v2.
    ```sh
    cd agent
    go build -o servitor-agent ./cmd/servitor-agent
-   ./servitor-agent --api http://localhost:8080 --enroll-token <one-time-enrollment-token> --host-id <host-uuid>
+   SERVITOR_ENROLL_TOKEN=<one-time-enrollment-token> ./servitor-agent --api http://localhost:8080 --host-id <host-uuid>
    ```
 
-The agent stores the returned per-agent credential in `./data/agent-credential` (0600) and reuses it. `--token <development-token>` remains only as a development fallback, accepted by the API only with `ALLOW_DEV_SHARED_TOKEN=true`. Replace `<host-uuid>` with a UUID. HTTP on localhost is for local development only. Put the API behind TLS before any non-local use.
+Secrets are never passed as command-line arguments, because any local user can read them with `ps`. Give the enrollment token in `SERVITOR_ENROLL_TOKEN` or a file named by `--enroll-token-file`. The agent stores the returned per-agent credential in `./data/agent-credential` (0600, in a 0700 directory) and reuses it; it refuses a credential file that other users can read. A development token (`SERVITOR_AGENT_TOKEN` or `--token-file`) remains only as a development fallback, accepted by the API only with `ALLOW_DEV_SHARED_TOKEN=true`. Replace `<host-uuid>` with a UUID. HTTP on localhost is for local development only. Put the API behind TLS before any non-local use.
 
 ## Repository map
 
@@ -80,7 +80,6 @@ The agent stores the returned per-agent credential in `./data/agent-credential` 
 - [Alert delivery: email and Web Push](docs/alert-delivery.md)
 - [Tenant data lifecycle: retention and deletion](docs/data-lifecycle.md)
 - [Production operations: deployment, TLS, monitoring, runbooks](docs/production-operations.md), with the [reference deployment](deploy/production/compose.yaml) and [alert rules](deploy/monitoring/servitor-alerts.yml)
-- The original [Ubuntu Server project PDF](Projeto%20Ubuntu%20Server.pdf) is retained as historical source material; the Servitor blueprint is the current product direction.
 
 ## CI and release evidence
 

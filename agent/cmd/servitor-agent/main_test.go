@@ -125,3 +125,78 @@ func TestEnrollRejectsNonCreated(t *testing.T) {
 		t.Fatal("enroll with a 401 response should fail")
 	}
 }
+
+func TestSaveCredentialTightensExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent-credential")
+	// A pre-existing, world-readable file must not keep its loose mode.
+	if err := os.WriteFile(path, []byte("old\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCredential(path, "new-credential"); err != nil {
+		t.Fatalf("saveCredential: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("credential file permissions = %o, want 0600", info.Mode().Perm())
+	}
+	if got, err := loadCredential(path); err != nil || got != "new-credential" {
+		t.Fatalf("loadCredential = %q, %v", got, err)
+	}
+}
+
+func TestSaveCredentialTightensExistingDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCredential(filepath.Join(dir, "cred"), "c"); err != nil {
+		t.Fatalf("saveCredential: %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0700 {
+		t.Fatalf("credential dir permissions = %o, want 0700", info.Mode().Perm())
+	}
+}
+
+func TestLoadCredentialRejectsLoosePermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cred")
+	if err := os.WriteFile(path, []byte("secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCredential(path); err == nil {
+		t.Fatal("loadCredential should refuse a group/world-readable credential file")
+	}
+}
+
+func TestReadSecretFromFileAndEnv(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("  file-secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readSecret(path, "SERVITOR_TEST_SECRET"); err != nil || got != "file-secret" {
+		t.Fatalf("readSecret(file) = %q, %v", got, err)
+	}
+	t.Setenv("SERVITOR_TEST_SECRET", "env-secret")
+	if got, err := readSecret("", "SERVITOR_TEST_SECRET"); err != nil || got != "env-secret" {
+		t.Fatalf("readSecret(env) = %q, %v", got, err)
+	}
+	if _, ok := os.LookupEnv("SERVITOR_TEST_SECRET"); ok {
+		t.Fatal("readSecret should clear the environment variable after reading it")
+	}
+}

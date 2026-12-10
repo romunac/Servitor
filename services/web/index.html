@@ -101,7 +101,7 @@
             </article>
             <article class="starter-step">
               <div class="starter-step-heading"><span class="starter-number">03</span><div><h3>Build the Linux agent</h3><p>Run it on your Linux host and point it at the local API.</p></div></div>
-              <div class="code-window"><div class="code-window-top"><span>LINUX HOST</span><button type="button" class="copy-command" aria-label="Copy Linux agent command">Copy</button></div><pre><code>cd agent &amp;&amp; go build -o servitor-agent ./cmd/servitor-agent &amp;&amp; ./servitor-agent --api http://localhost:8080 --token &lt;development-token&gt; --host-id &lt;host-uuid&gt;</code></pre></div>
+              <div class="code-window"><div class="code-window-top"><span>LINUX HOST</span><button type="button" class="copy-command" aria-label="Copy Linux agent command">Copy</button></div><pre><code>cd agent &amp;&amp; go build -o servitor-agent ./cmd/servitor-agent &amp;&amp; SERVITOR_AGENT_TOKEN=&lt;development-token&gt; ./servitor-agent --api http://localhost:8080 --host-id &lt;host-uuid&gt;</code></pre></div>
             </article>
             <p class="starter-caution"><span aria-hidden="true">!</span> Local development only. Put the API behind TLS before any non-local use, and keep the shared development token private.</p>
           </div>
