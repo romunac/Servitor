@@ -9,7 +9,9 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
 FROM node:25-alpine
-ENV NODE_ENV=production
+# Release name shown in Sentry, e.g. servitor-api@<git sha>. Not a secret.
+ARG SENTRY_RELEASE=""
+ENV NODE_ENV=production SENTRY_RELEASE=${SENTRY_RELEASE}
 WORKDIR /app
 COPY --from=build --chown=root:root /app/node_modules ./node_modules
 COPY --from=build --chown=root:root /app/dist ./dist
@@ -20,4 +22,6 @@ USER node
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1
-CMD ["node", "dist/server.js"]
+# instrument.js loads first so Sentry can trace the app; it does nothing
+# unless SENTRY_DSN or SENTRY_DSN_FILE is set (docs/error-tracking.md).
+CMD ["node", "--enable-source-maps", "--import", "./dist/instrument.js", "dist/server.js"]

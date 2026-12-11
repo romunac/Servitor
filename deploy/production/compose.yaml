@@ -16,15 +16,18 @@ x-api: &api
   build:
     context: ../../services/api
     dockerfile: Dockerfile
+    args:
+      # e.g. SENTRY_RELEASE=servitor-api@$(git rev-parse --short HEAD)
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
   image: ${SERVITOR_API_IMAGE:-servitor-api:local}
   read_only: true
   tmpfs: [/tmp]
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  # internal: Redis and Caddy. egress: managed PostgreSQL and the email /
-  # push providers. No ports are published for the API.
+  # internal: Redis and Caddy. egress: managed PostgreSQL, the email /
+  # push providers and Sentry. No ports are published for the API.
   networks: [internal, egress]
-  secrets: [database_url, redis_url, jwt_secret, smtp_url, vapid_private_key, metrics_token]
+  secrets: [database_url, redis_url, jwt_secret, smtp_url, vapid_private_key, metrics_token, sentry_dsn]
   environment:
     NODE_ENV: production
     PORT: "8080"
@@ -34,6 +37,9 @@ x-api: &api
     SMTP_URL_FILE: /run/secrets/smtp_url
     VAPID_PRIVATE_KEY_FILE: /run/secrets/vapid_private_key
     METRICS_TOKEN_FILE: /run/secrets/metrics_token
+    # Leave secrets/sentry_dsn empty to keep error tracking off.
+    SENTRY_DSN_FILE: /run/secrets/sentry_dsn
+    SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
     ALLOW_DEV_SHARED_TOKEN: "false"
     APP_BASE_URL: https://${SERVITOR_DOMAIN:?set SERVITOR_DOMAIN}
     NOTIFY_EMAIL_ENABLED: ${NOTIFY_EMAIL_ENABLED:-false}
@@ -50,7 +56,7 @@ x-api: &api
 services:
   migrate:
     <<: *api
-    command: ["node", "dist/migrate.js"]
+    command: ["node", "--enable-source-maps", "--import", "./dist/instrument.js", "dist/migrate.js"]
     restart: "no"
 
   api:
@@ -107,3 +113,4 @@ secrets:
   smtp_url: {file: ./secrets/smtp_url}
   vapid_private_key: {file: ./secrets/vapid_private_key}
   metrics_token: {file: ./secrets/metrics_token}
+  sentry_dsn: {file: ./secrets/sentry_dsn}
