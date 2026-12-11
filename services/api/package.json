@@ -11,7 +11,7 @@
     "jobs:prod": "node dist/jobs.js",
     "migrate": "tsx src/migrate.ts",
     "jobs": "tsx src/jobs.ts",
-    "test": "tsx --test --test-concurrency=1 src/auth.test.ts src/server.test.ts src/dashboard.test.ts src/delivery.test.ts src/lifecycle.test.ts",
+    "test": "tsx --test --test-concurrency=1 src/errors.test.ts src/auth.test.ts src/server.test.ts src/dashboard.test.ts src/delivery.test.ts src/lifecycle.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
