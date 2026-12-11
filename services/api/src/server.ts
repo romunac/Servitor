@@ -24,6 +24,7 @@ import {
   type Role
 } from './auth.js';
 import { pool as defaultPool } from './store.js';
+import { finalErrorHandler } from './errors.js';
 import {
   evaluateTenant,
   healthState,
@@ -2359,10 +2360,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     })
   );
 
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('request_failed', err.message);
-    res.status(400).json({ error: 'invalid_request' });
-  });
+  app.use(finalErrorHandler);
 
   return app;
 }
