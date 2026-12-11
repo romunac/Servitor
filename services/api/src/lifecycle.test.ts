@@ -116,6 +116,53 @@ test('retention deletes only expired rows of the target tenant', async () => {
   assert.ok(Object.values(again.counts).every((n) => n === 0));
 });
 
+test('a retention run that fails part-way keeps its progress and the next run finishes the job', async () => {
+  const a = await makeTenant(pool, 'A');
+  const b = await makeTenant(pool, 'B');
+  await seed(a.tenantId, a.adminId);
+  await seed(b.tenantId, b.adminId);
+  const aBefore = await snapshot(a.tenantId);
+  const bBefore = await snapshot(b.tenantId);
+
+  // Fail the incident step, which runs after telemetry and before audit.
+  await pool.query(`CREATE FUNCTION test_fail_note_delete() RETURNS trigger AS $$
+    BEGIN RAISE EXCEPTION 'injected failure'; END; $$ LANGUAGE plpgsql`);
+  await pool.query(`CREATE TRIGGER test_fail_note_delete BEFORE DELETE ON incident_notes
+    FOR EACH ROW EXECUTE FUNCTION test_fail_note_delete()`);
+  try {
+    await assert.rejects(runRetention(pool, a.tenantId, DEFAULTS, { dryRun: false, batchSize: 1 }), /injected failure/);
+  } finally {
+    await pool.query('DROP TRIGGER test_fail_note_delete ON incident_notes');
+    await pool.query('DROP FUNCTION test_fail_note_delete()');
+  }
+
+  const partial = await snapshot(a.tenantId);
+  assert.equal(partial.samples, 1, 'telemetry deleted before the failure stays deleted');
+  assert.equal(partial.batches, 1);
+  assert.equal(partial.incidents, aBefore.incidents, 'the failed incident batch rolled back as a whole');
+  assert.equal(partial.intents, aBefore.intents);
+  assert.equal(partial.notes, aBefore.notes);
+  assert.equal(partial.audit, aBefore.audit, 'steps after the failure did not run');
+  const failed = (await pool.query(`SELECT status, error, counts FROM lifecycle_job_runs WHERE tenant_id = $1`, [a.tenantId])).rows;
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].status, 'failed');
+  assert.match(failed[0].error, /injected failure/);
+  assert.deepEqual(failed[0].counts, { metric_samples: 2, metric_batches: 1 });
+  assert.deepEqual(await snapshot(b.tenantId), bBefore, 'tenant B is untouched');
+
+  // The next run deletes only what is left and ends where a clean run would.
+  const resumed = await runRetention(pool, a.tenantId, DEFAULTS, { dryRun: false, batchSize: 1 });
+  assert.deepEqual(resumed.counts, { metric_samples: 0, metric_batches: 0, incidents: 1, incident_children: 5, audit_events: 1 });
+  const done = await snapshot(a.tenantId);
+  assert.deepEqual(
+    { samples: done.samples, batches: done.batches, incidents: done.incidents, notes: done.notes, audit: done.audit },
+    { samples: 1, batches: 1, incidents: 2, notes: 0, audit: 1 }
+  );
+  const check = await runRetention(pool, a.tenantId, DEFAULTS, { dryRun: true });
+  assert.ok(Object.values(check.counts).every((n) => n === 0), 'a dry run after the resumed run finds nothing left');
+  assert.deepEqual(await snapshot(b.tenantId), bBefore, 'tenant B is still untouched');
+});
+
 test('per-tenant policy overrides the deployment defaults for that tenant only', async () => {
   const a = await makeTenant(pool, 'A');
   const b = await makeTenant(pool, 'B');
