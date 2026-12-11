@@ -11,6 +11,7 @@ import {
   withAdvisoryLock
 } from './lifecycle.js';
 import { pool } from './store.js';
+import { flushErrors, reportError } from './observability.js';
 
 // Operator entry point for the background jobs. Every lifecycle command is
 // a dry run unless --apply is given. Output is one JSON document (counts
@@ -68,6 +69,8 @@ try {
   console.log(JSON.stringify(await main(), null, 2));
 } catch (error) {
   console.error('job_failed', error instanceof Error ? error.message : String(error));
+  reportError(error, 'jobs', { command: command ?? 'none' });
+  await flushErrors();
   process.exitCode = 1;
 } finally {
   await pool.end();

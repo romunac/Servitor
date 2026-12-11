@@ -26,7 +26,7 @@ Issue #19. This page separates what is **specified**, what is **tested** (in CI 
 |---|---|
 | Public TLS | Caddy is the only service with published ports (80 and 443). It gets and renews certificates automatically (ACME), redirects HTTP to HTTPS, sends HSTS, limits request bodies to 1 MB, and does not serve `/metrics` publicly. |
 | Least privilege | The API runs as the image's unprivileged `node` user, with a read-only root filesystem, `cap_drop: [ALL]` and `no-new-privileges`. Redis is on an internal-only network. The API's database role should own only the Servitor schema, and must not be a superuser: superusers bypass row-level security. |
-| Secrets | `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, `SMTP_URL`, `VAPID_PRIVATE_KEY` and `METRICS_TOKEN` are files under `deploy/production/secrets/` (mode 0600; the directory is ignored by Git), mounted as Docker secrets and read through `*_FILE` variables. On a managed platform, use its secret manager instead. |
+| Secrets | `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, `SMTP_URL`, `VAPID_PRIVATE_KEY`, `METRICS_TOKEN` and `SENTRY_DSN` are files under `deploy/production/secrets/` (mode 0600; the directory is ignored by Git), mounted as Docker secrets and read through `*_FILE` variables. On a managed platform, use its secret manager instead. |
 | Health checks | `/health` (process) is used by the container healthcheck and by Caddy. `/ready` checks PostgreSQL and Redis. |
 | PostgreSQL | A managed instance with encryption at rest, automated backups and point-in-time recovery (PITR), reached over TLS (`?sslmode=verify-full` in `DATABASE_URL`). |
 

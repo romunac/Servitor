@@ -6,15 +6,16 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').cpSync('src/migrations', 'dist/migrations', { recursive: true })\"",
-    "start": "node dist/server.js",
-    "migrate:prod": "node dist/migrate.js",
-    "jobs:prod": "node dist/jobs.js",
+    "start": "node --enable-source-maps --import ./dist/instrument.js dist/server.js",
+    "migrate:prod": "node --enable-source-maps --import ./dist/instrument.js dist/migrate.js",
+    "jobs:prod": "node --enable-source-maps --import ./dist/instrument.js dist/jobs.js",
     "migrate": "tsx src/migrate.ts",
     "jobs": "tsx src/jobs.ts",
-    "test": "tsx --test --test-concurrency=1 src/errors.test.ts src/auth.test.ts src/server.test.ts src/dashboard.test.ts src/delivery.test.ts src/lifecycle.test.ts",
+    "test": "tsx --test --test-concurrency=1 src/errors.test.ts src/sentry-config.test.ts src/auth.test.ts src/server.test.ts src/dashboard.test.ts src/delivery.test.ts src/lifecycle.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@sentry/node": "^11.27.0",
     "dotenv": "^18.0.10",
     "express": "^5.1.0",
     "express-rate-limit": "^8.7.5",

@@ -80,11 +80,11 @@ jobs:
       - name: PostgreSQL backup and restore drill (disposable container)
         run: bash scripts/verify-postgres-restore.sh
       - name: Build the production API image
-        run: docker build -f services/api/Dockerfile -t servitor-api:ci services/api
+        run: docker build -f services/api/Dockerfile --build-arg SENTRY_RELEASE=servitor-api@${{ github.sha }} -t servitor-api:ci services/api
       - name: Validate the production compose file
         run: |
           mkdir -p deploy/production/secrets
-          for n in database_url redis_url jwt_secret smtp_url vapid_private_key metrics_token; do
+          for n in database_url redis_url jwt_secret smtp_url vapid_private_key metrics_token sentry_dsn; do
             echo placeholder > "deploy/production/secrets/$n"
           done
           SERVITOR_DOMAIN=api.example.invalid ACME_EMAIL=ops@example.invalid \

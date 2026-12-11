@@ -25,6 +25,7 @@ import {
 } from './auth.js';
 import { pool as defaultPool } from './store.js';
 import { finalErrorHandler } from './errors.js';
+import { flushErrors, reportError, withMonitor } from './observability.js';
 import {
   evaluateTenant,
   healthState,
@@ -354,7 +355,10 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           // Deliver new or escalated incidents now rather than on the next tick.
           if (result.incidentsOpened + result.incidentsEscalated > 0) dispatcher?.kick();
         })
-        .catch((error: unknown) => console.error('evaluation_failed', error))
+        .catch((error: unknown) => {
+          console.error('evaluation_failed', error);
+          reportError(error, 'evaluate', { tenantId });
+        })
         .finally(() => {
           evaluationRunning.delete(tenantId);
           drainEvaluations();
@@ -2353,6 +2357,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       } catch (error) {
         await client.query('ROLLBACK').catch(() => undefined);
         console.error('telemetry_ingest_failed', error);
+        reportError(error, 'ingest');
         res.status(500).json({ error: 'ingestion_failed' });
       } finally {
         client.release();
@@ -2411,7 +2416,18 @@ function scheduleLifecycleJobs(): void {
       })
     );
   };
-  const tick = () => void run().catch((error) => console.error('lifecycle_jobs_failed', error instanceof Error ? error.message : String(error)));
+  // A Sentry cron monitor reports a failed or missed run; the monitor is
+  // created on the first check-in, and nothing is sent when Sentry is off.
+  const monitorConfig = {
+    schedule: { type: 'interval' as const, value: Math.max(1, Math.round(intervalMs / 60_000)), unit: 'minute' as const },
+    checkinMargin: 30,
+    maxRuntime: 60
+  };
+  const tick = () =>
+    void withMonitor('servitor-lifecycle-jobs', run, monitorConfig).catch((error: unknown) => {
+      console.error('lifecycle_jobs_failed', error instanceof Error ? error.message : String(error));
+      reportError(error, 'lifecycle');
+    });
   setInterval(tick, intervalMs).unref();
   setTimeout(tick, 60_000).unref();
 }
@@ -2419,8 +2435,10 @@ function scheduleLifecycleJobs(): void {
 const isMain =
   process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.js') || false;
 if (isMain) {
-  start().catch((error) => {
+  start().catch(async (error: unknown) => {
     console.error('startup_failed', error);
+    reportError(error, 'startup');
+    await flushErrors();
     process.exit(1);
   });
 }

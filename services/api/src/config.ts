@@ -14,7 +14,8 @@ export const SECRET_VARIABLES = [
   'SMTP_URL',
   'SMTP_PASS',
   'VAPID_PRIVATE_KEY',
-  'METRICS_TOKEN'
+  'METRICS_TOKEN',
+  'SENTRY_DSN'
 ] as const;
 
 export function loadSecretFiles(env: NodeJS.ProcessEnv = process.env): void {

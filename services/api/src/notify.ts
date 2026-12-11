@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import nodemailer from 'nodemailer';
 import { sendNotification } from 'web-push';
 import type pg from 'pg';
+import { reportError } from './observability.js';
 
 type Db = Pick<pg.Pool, 'connect' | 'query'>;
 
@@ -312,6 +313,7 @@ async function deliverIntent(
     await client.query('ROLLBACK').catch(() => undefined);
     // Leave the intent pending; the lease expires and it is retried.
     console.error('notification_dispatch_failed', { intentId: intent.id, error: error instanceof Error ? error.message : String(error) });
+    reportError(error, 'notify', { intentId: intent.id });
     return 'retrying';
   } finally {
     client.release();
@@ -557,6 +559,7 @@ export class Dispatcher {
         } while (this.again);
       } catch (error) {
         console.error('notification_dispatch_error', error instanceof Error ? error.message : String(error));
+        reportError(error, 'notify');
       } finally {
         this.running = false;
       }
