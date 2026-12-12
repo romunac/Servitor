@@ -191,6 +191,65 @@ test('enrollment happy path, replay, expiry, wrong host, and telemetry auth', as
   assert.equal(expired.json.error, 'enrollment_expired');
 });
 
+test('telemetry stores every sample of a batch once, and a duplicate batch adds none', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', {
+    email: 'admin@example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+  const hostId = randomUUID();
+  const enrollment = await req('POST', '/v1/admin/enrollments', { tenantId, hostId }, adminToken);
+  const enrolled = await req('POST', '/v1/agents/enroll', {
+    enrollmentToken: enrollment.json.enrollmentToken,
+    hostId
+  });
+  const credential = enrolled.json.credential as string;
+
+  const observedAt = new Date().toISOString();
+  // Sources may hold characters that need quoting inside a PostgreSQL array.
+  const awkward = 'hwmon0/acpi "zone", {1}\\x';
+  const metrics = [
+    { name: 'cpu_percent', value: 12.5, unit: 'percent', observedAt },
+    { name: 'memory_percent', value: 40, unit: 'percent', source: 'proc/meminfo', observedAt },
+    { name: 'temperature_c', value: -3.25, unit: 'celsius', source: awkward, observedAt },
+    { name: 'temperature_c', value: 61, unit: 'celsius', source: 'NULL', observedAt }
+  ];
+  const batchId = randomUUID();
+  const body = { hostId, agentVersion: '0.1.0', sequence: 7, batchId, metrics };
+  const first = await req('POST', '/v1/telemetry', body, credential);
+  assert.equal(first.status, 202);
+  assert.equal(first.json.duplicate, false);
+  const again = await req('POST', '/v1/telemetry', body, credential);
+  assert.equal(again.status, 202);
+  assert.equal(again.json.duplicate, true);
+
+  const stored = await pool.query(
+    `SELECT tenant_id AS "tenantId", host_id AS "hostId", name, value, unit, source, observed_at AS "observedAt"
+     FROM metric_samples WHERE batch_id = $1 ORDER BY id`,
+    [batchId]
+  );
+  assert.equal(stored.rowCount, metrics.length);
+  stored.rows.forEach((row, i) => {
+    assert.equal(row.tenantId, tenantId);
+    assert.equal(row.hostId, hostId);
+    assert.equal(row.name, metrics[i].name);
+    assert.equal(row.value, metrics[i].value);
+    assert.equal(row.unit, metrics[i].unit);
+    assert.equal(row.source, metrics[i].source ?? null);
+    assert.equal((row.observedAt as Date).toISOString(), observedAt);
+  });
+});
+
+test('telemetry without a bearer is refused before its body is validated', async () => {
+  const missing = await req('POST', '/v1/telemetry', { not: 'a batch' });
+  assert.equal(missing.status, 401);
+  assert.equal(missing.json.error, 'unauthorized');
+  assert.equal(missing.json.details, undefined);
+});
+
 test('rotation invalidates the old credential; revocation rejects telemetry immediately', async () => {
   await resetDb();
   const admin = await req('POST', '/v1/auth/register', {

@@ -2265,6 +2265,13 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   app.post(
     '/v1/telemetry',
     asyncHandler(async (req, res) => {
+      // A request without a bearer is refused before its body is validated
+      // or a database connection is taken.
+      const bearer = parseBearer(req);
+      if (!bearer) {
+        res.status(401).json({ error: 'unauthorized' });
+        return;
+      }
       const parsed = batchSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
@@ -2281,11 +2288,6 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         // Authenticate before writing anything.
         let tenantId: string;
         let isDev = false;
-        const bearer = parseBearer(req);
-        if (!bearer) {
-          res.status(401).json({ error: 'unauthorized' });
-          return;
-        }
         const credential = await client.query(
           `SELECT id, tenant_id AS "tenantId", host_id AS "hostId", expires_at AS "expiresAt", revoked_at AS "revokedAt"
            FROM agent_credentials WHERE credential_hash = $1`,
@@ -2341,13 +2343,26 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           [batch.batchId, batch.hostId, batch.sequence]
         );
         if (inserted.rowCount) {
-          for (const sample of batch.metrics) {
-            await client.query(
-              `INSERT INTO metric_samples (tenant_id, host_id, batch_id, name, value, unit, source, observed_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-              [tenantId, batch.hostId, batch.batchId, sample.name, sample.value, sample.unit, sample.source ?? null, sample.observedAt]
-            );
-          }
+          // One statement for the whole batch rather than a round trip per
+          // sample (a batch may hold up to MAX_BATCH_SIZE samples).
+          const m = batch.metrics;
+          await client.query(
+            `INSERT INTO metric_samples (tenant_id, host_id, batch_id, name, value, unit, source, observed_at)
+             SELECT $1::uuid, $2::uuid, $3::uuid, s.name, s.value, s.unit, s.source, s.observed_at
+             FROM unnest($4::text[], $5::float8[], $6::text[], $7::text[], $8::timestamptz[])
+               WITH ORDINALITY AS s(name, value, unit, source, observed_at, ord)
+             ORDER BY s.ord`,
+            [
+              tenantId,
+              batch.hostId,
+              batch.batchId,
+              m.map((x) => x.name),
+              m.map((x) => x.value),
+              m.map((x) => x.unit),
+              m.map((x) => x.source ?? null),
+              m.map((x) => x.observedAt)
+            ]
+          );
         }
         await client.query('COMMIT');
         // Evaluate alert policies asynchronously (coalesced and bounded):
