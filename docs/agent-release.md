@@ -96,4 +96,4 @@ The release workflow injected the version with `-X github.com/servitor/agent/cmd
 
 ## Release limitations
 
-The workflow is configured for reproducible Go builds and to publish checksums and provenance. **No release has been published yet.** The first release run, installed-host verification on a supported host, provenance verification from a clean customer environment, and a `release`-mode drill on an installed host remain open (#18). A GitHub-hosted CI build, or the local drill, is not hardware compatibility evidence.
+The workflow is configured for reproducible Go builds and to publish checksums and provenance. The first release run published `v0.2.0-rc.2` as a pre-release on 2026-12-11, with amd64 and arm64 tarballs and `SHA256SUMS`. Installed-host verification on a supported host, provenance verification from a clean customer environment, and a `release`-mode drill on an installed host remain open (#18). A GitHub-hosted CI build, or the local drill, is not hardware compatibility evidence.

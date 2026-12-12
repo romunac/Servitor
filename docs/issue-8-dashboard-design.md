@@ -1,6 +1,6 @@
 # Issue #8 — Tenant-scoped dashboard and incident workflow: design
 
-Status: implemented on branch `issue-8-dashboard` (base: main `c1ed9f81`, PR #11 merged).
+Status: implemented and merged to main as PR #12 (built on branch `issue-8-dashboard`, base main `c1ed9f81`).
 Depends on: issue #7 (per-agent identity, user auth, RBAC) — merged as PR #11.
 Out of scope: predictive analytics, automated remediation hooks, environment discovery.
 
