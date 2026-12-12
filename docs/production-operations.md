@@ -66,7 +66,7 @@ It contains no tenant ids. Use `deploy/monitoring/prometheus.yml` (scrape config
 `ServitorTlsCertificateExpiring`. Caddy renews automatically. If it has not, check its logs for ACME errors, DNS records, and whether ports 80 and 443 are reachable.
 
 ### Database down
-`ServitorDatabaseDown`. Check the managed instance's status, connection limits, and network path. Telemetry returns 500 while the database is unavailable; agents spool locally (bounded at 5 MiB) and resend.
+`ServitorDatabaseDown`. Check the managed instance's status, connection limits, and network path. Telemetry returns 500 while the database is unavailable; agents spool locally (bounded at 5 MiB) and resend. Each agent logs `telemetry delivery failing` once when an outage starts and `telemetry delivery recovered` when it ends. A spooled batch the API rejects as invalid (400, 413 or 422, for example one older than the 7-day ingest window) is dropped and logged, so it cannot block the batches behind it; batches refused with 401 or 403 are kept until the credential is fixed.
 
 ### Redis down
 `ServitorRedisDown`. `/ready` returns 503. Restart the `redis` service. Redis currently holds no data that must survive.

@@ -5,15 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -91,6 +90,7 @@ func main() {
 		log.Fatalf("credential: %v", err)
 	}
 	var sequence uint64
+	link := &deliveryState{}
 	for range time.Tick(*interval) {
 		sequence++
 		metrics := collect.Read()
@@ -112,19 +112,49 @@ func main() {
 			log.Printf("encode: %v", err)
 			continue
 		}
-		if err := flush(*api, credential, *spool, client); err != nil {
-			log.Printf("spool flush: %v", err)
+		link.deliver(*api, credential, *spool, payload, client)
+	}
+}
+
+// spoolLimit bounds the offline spool file.
+const spoolLimit = 5 * 1024 * 1024
+
+// deliveryState remembers whether the last delivery failed, so that an API
+// outage is logged once when it starts and once when it ends rather than on
+// every tick.
+type deliveryState struct {
+	failing bool
+}
+
+// deliver sends spooled batches first, then payload. A batch that fails for
+// a reason that may pass (network error, 5xx, 429, revoked or mismatched
+// credential) is spooled for a later attempt; a batch the server rejected as
+// invalid is dropped, because resending it can never succeed.
+func (d *deliveryState) deliver(api, credential, spoolPath string, payload []byte, client *http.Client) {
+	flushErr := flush(api, credential, spoolPath, client)
+	sendErr := send(api, credential, payload, client)
+	var rejected *rejectedError
+	switch {
+	case sendErr == nil:
+	case errors.As(sendErr, &rejected):
+		log.Printf("dropping batch: %v", sendErr)
+	default:
+		if err := appendBounded(spoolPath, payload, spoolLimit); err != nil {
+			log.Printf("buffer failed: %v", err)
 		}
-		if err := send(*api, credential, payload, client); err != nil {
-			if err := appendBounded(*spool, payload, 5*1024*1024); err != nil {
-				log.Printf("buffer failed: %v", err)
-			}
-		}
-		var mem runtime.MemStats
-		runtime.ReadMemStats(&mem)
-		if math.IsNaN(float64(mem.Alloc)) {
-			log.Print("agent runtime stats unavailable")
-		}
+	}
+
+	failure := sendErr
+	if failure == nil || errors.As(failure, &rejected) {
+		failure = flushErr
+	}
+	switch {
+	case failure != nil && !d.failing:
+		d.failing = true
+		log.Printf("telemetry delivery failing, spooling to %s: %v", spoolPath, failure)
+	case failure == nil && d.failing:
+		d.failing = false
+		log.Print("telemetry delivery recovered")
 	}
 }
 
@@ -308,6 +338,31 @@ func loadCredential(path string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
+// rejectedError reports a batch the server refused as malformed or too
+// large. Sending the same bytes again cannot succeed.
+type rejectedError struct {
+	status string
+}
+
+func (e *rejectedError) Error() string {
+	return "server rejected the batch as invalid: " + e.status
+}
+
+// permanentRejection reports whether a telemetry response status means the
+// batch itself is unacceptable. Authentication failures (401, 403) are not
+// included: the batch may still be delivered after the credential is fixed.
+func permanentRejection(code int) bool {
+	switch code {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
+}
+
+// maxResponseDrain bounds how much of a response body is read so that the
+// connection can be reused for the next request.
+const maxResponseDrain = 64 * 1024
+
 func send(api, token string, payload []byte, client *http.Client) error {
 	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(api, "/")+"/v1/telemetry", bytes.NewReader(payload))
 	if err != nil {
@@ -320,10 +375,14 @@ func send(api, token string, payload []byte, client *http.Client) error {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("server returned %s", resp.Status)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrain))
+	if resp.StatusCode == http.StatusAccepted {
+		return nil
 	}
-	return nil
+	if permanentRejection(resp.StatusCode) {
+		return &rejectedError{status: resp.Status}
+	}
+	return fmt.Errorf("server returned %s", resp.Status)
 }
 
 func appendBounded(path string, data []byte, limit int64) error {
@@ -346,6 +405,11 @@ func appendBounded(path string, data []byte, limit int64) error {
 	return err
 }
 
+// flush sends the spooled batches in order and removes the spool once all
+// are delivered. It stops at the first batch that fails for a reason that
+// may pass and keeps it and every later batch. A batch the server rejects as
+// invalid (for example one older than the API accepts, or a line cut short
+// by a crash) is dropped, so that it cannot block the spool for good.
 func flush(api, token, path string, client *http.Client) error {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) || len(data) == 0 {
@@ -355,11 +419,30 @@ func flush(api, token, path string, client *http.Client) error {
 		return err
 	}
 	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	dropped := 0
 	for i, line := range lines {
-		if err := send(api, token, line, client); err != nil {
-			remainder := bytes.Join(lines[i:], []byte("\n"))
-			return writePrivateFile(path, append(remainder, '\n'))
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
 		}
+		err := send(api, token, line, client)
+		var rejected *rejectedError
+		if errors.As(err, &rejected) {
+			dropped++
+			continue
+		}
+		if err != nil {
+			if dropped > 0 {
+				log.Printf("dropped %d spooled batches the server rejected as invalid", dropped)
+			}
+			remainder := bytes.Join(lines[i:], []byte("\n"))
+			if werr := writePrivateFile(path, append(remainder, '\n')); werr != nil {
+				return werr
+			}
+			return err
+		}
+	}
+	if dropped > 0 {
+		log.Printf("dropped %d spooled batches the server rejected as invalid", dropped)
 	}
 	return os.Remove(path)
 }
