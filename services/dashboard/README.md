@@ -9,7 +9,7 @@ The web dashboard for Servitor: React 19, TypeScript, Vite and Tailwind CSS, tes
 - **Fleet**: hosts by health state (healthy, stale, offline, no temperature sensor) and a table with the latest temperature, CPU and memory, last seen time and agent version. Hosts that need attention come first. The view refreshes every 30 seconds.
 - **Host detail** (`#/hosts/<id>`): current values and 24-hour, 7-day and 30-day history charts for temperature, CPU and memory from `GET /v1/tenants/:tenantId/hosts/:hostId/history`. The line is the average of each interval and the band its minimum and maximum; a gap means the host sent no samples.
 
-Not yet: incidents and policies, the live fleet stream, and serving the built files from the production edge.
+Not yet: incidents and policies, and the live fleet stream.
 
 ## Run it locally
 
@@ -32,3 +32,7 @@ npm run build   # writes dist/
 ```
 
 CI runs the same checks and `npm audit --audit-level=high` in the `dashboard` job.
+
+## Production
+
+`Dockerfile` builds the public edge image: the dashboard is built with Node and copied into a `caddy:2-alpine` image at `/srv/dashboard`. `deploy/production/compose.yaml` builds it for the `caddy` service, and `deploy/production/Caddyfile` serves the dashboard on the same domain as the API (`/v1/*`, `/health` and `/ready` go to the API). See `docs/production-operations.md`. `scripts/smoke-edge.sh` tests the routing against a built image.
