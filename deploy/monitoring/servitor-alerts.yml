@@ -88,3 +88,24 @@ groups:
         annotations:
           summary: Retention has not completed a non-dry run in 2 days
           runbook: docs/data-lifecycle.md#failures-and-retries
+
+  - name: servitor-ingest
+    rules:
+      - alert: ServitorTelemetryErrors
+        # Batches answered 500. Agents keep them spooled and resend, so a short
+        # blip loses nothing; a lasting one means telemetry is not stored.
+        expr: increase(servitor_telemetry_batches_total{result="error"}[10m]) > 0
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: Telemetry batches have been failing with server errors for 10 minutes
+          runbook: docs/production-operations.md#telemetry-errors
+      - alert: ServitorTelemetryIngestSlow
+        expr: >-
+          histogram_quantile(0.95,
+            sum by (instance, le) (rate(servitor_telemetry_ingest_duration_seconds_bucket[10m]))) > 1
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: 95% of telemetry batches take more than 1 second to store
+          runbook: docs/production-operations.md#telemetry-slow
