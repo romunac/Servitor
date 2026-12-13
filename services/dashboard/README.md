@@ -1,0 +1,34 @@
+# Servitor dashboard
+
+The web dashboard for Servitor: React 19, TypeScript, Vite and Tailwind CSS, tested with Vitest and Testing Library.
+
+## What it shows
+
+- **Sign in** with a Servitor account (email and password). The access token stays in memory; the refresh token is kept in the tab's `sessionStorage`, so a reload keeps you signed in and closing the tab signs you out.
+- **Tenant choice** from `GET /v1/me`. With one tenant it opens directly; with several you pick one, and can switch from the header.
+- **Fleet**: hosts by health state (healthy, stale, offline, no temperature sensor) and a table with the latest temperature, CPU and memory, last seen time and agent version. Hosts that need attention come first. The view refreshes every 30 seconds.
+- **Host detail** (`#/hosts/<id>`): current values and 24-hour, 7-day and 30-day history charts for temperature, CPU and memory from `GET /v1/tenants/:tenantId/hosts/:hostId/history`. The line is the average of each interval and the band its minimum and maximum; a gap means the host sent no samples.
+
+Not yet: incidents and policies, the live fleet stream, and serving the built files from the production edge.
+
+## Run it locally
+
+Start the API first (see the repository README; it listens on port 8080), then:
+
+```sh
+cd services/dashboard
+npm ci
+npm run dev
+```
+
+Open http://localhost:5173. The dev server proxies `/v1` to the API, so the browser sees one origin and the API needs no CORS settings. Point it at another API with `SERVITOR_API_URL=http://host:port npm run dev`.
+
+## Checks
+
+```sh
+npm run typecheck
+npm test
+npm run build   # writes dist/
+```
+
+CI runs the same checks and `npm audit --audit-level=high` in the `dashboard` job.
