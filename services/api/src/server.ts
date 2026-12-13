@@ -302,6 +302,49 @@ async function fleetSnapshot(
   }
 }
 
+// --- Host metric history (time-bucketed, for charts) ---
+
+/** Bucket widths a chart can use, smallest first. */
+const HISTORY_BUCKETS_SECONDS = [60, 300, 900, 1800, 3600, 10800, 21600, 43200, 86400] as const;
+/** Upper bound on points per response, whatever the range and bucket. */
+export const MAX_HISTORY_POINTS = 1000;
+/** Points aimed for when the client gives no bucket. */
+const DEFAULT_HISTORY_POINTS = 240;
+/** Longest range one request may cover (a little over the 90-day default retention). */
+const MAX_HISTORY_RANGE_MS = 93 * 24 * 3600 * 1000;
+const DEFAULT_HISTORY_RANGE_MS = 24 * 3600 * 1000;
+
+const historyQuerySchema = z.object({
+  metric: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
+  from: z.iso.datetime({ offset: true }).optional(),
+  to: z.iso.datetime({ offset: true }).optional(),
+  bucket: z.coerce.number().int().min(60).max(86400).optional()
+});
+
+export type HistoryWindow = { from: Date; to: Date; bucketSeconds: number } | { error: string };
+
+/**
+ * Resolves the time window and bucket width of a history request. Without
+ * `to` the window ends now; without `from` it covers the 24 hours before
+ * `to`. Without `bucket`, the smallest standard width that keeps the
+ * response at or under DEFAULT_HISTORY_POINTS is chosen.
+ */
+export function historyWindow(q: { from?: string; to?: string; bucket?: number }, nowMs: number): HistoryWindow {
+  const to = q.to ? new Date(q.to) : new Date(nowMs);
+  const from = q.from ? new Date(q.from) : new Date(to.getTime() - DEFAULT_HISTORY_RANGE_MS);
+  const rangeMs = to.getTime() - from.getTime();
+  if (rangeMs <= 0) return { error: 'invalid_range' };
+  if (rangeMs > MAX_HISTORY_RANGE_MS) return { error: 'range_too_long' };
+  const rangeSeconds = rangeMs / 1000;
+  if (q.bucket !== undefined) {
+    if (Math.ceil(rangeSeconds / q.bucket) > MAX_HISTORY_POINTS) return { error: 'too_many_points' };
+    return { from, to, bucketSeconds: q.bucket };
+  }
+  const wanted = rangeSeconds / DEFAULT_HISTORY_POINTS;
+  const bucketSeconds = HISTORY_BUCKETS_SECONDS.find((b) => b >= wanted) ?? HISTORY_BUCKETS_SECONDS.at(-1)!;
+  return { from, to, bucketSeconds };
+}
+
 export interface CreateAppOptions {
   jwtSecret?: string;
   /** Notification dispatcher; kicked after telemetry evaluation. */
@@ -1304,6 +1347,72 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         );
         await client.query('COMMIT');
         res.json({ host, history: history.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  // Time-bucketed history of one metric for one host, for charts. Raw
+  // samples are summarised in the database (avg/min/max/count per bucket),
+  // so a week of 15-second samples is a few hundred points, not 40,000.
+  // A bucket with no samples is left out: a client draws it as a gap, which
+  // is how an offline period shows on a chart.
+  app.get(
+    '/v1/tenants/:tenantId/hosts/:hostId/history',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const hostId = uuidSchema.safeParse(req.params.hostId);
+      const query = historyQuerySchema.safeParse(req.query);
+      if (!hostId.success || !query.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const range = historyWindow(query.data, Date.now());
+      if ('error' in range) {
+        res.status(400).json({ error: range.error });
+        return;
+      }
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const host = await client.query('SELECT 1 FROM hosts WHERE id = $1 AND tenant_id = $2', [hostId.data, tenantId]);
+        if (!host.rowCount) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'host_not_found' });
+          return;
+        }
+        const buckets = await client.query(
+          `SELECT date_bin(make_interval(secs => $4), observed_at, TIMESTAMPTZ '2000-01-01 00:00:00+00') AS start,
+                  avg(value)::float8 AS avg, min(value)::float8 AS min, max(value)::float8 AS max, count(*)::int AS count
+           FROM metric_samples
+           WHERE tenant_id = $1 AND host_id = $2 AND name = $3 AND observed_at >= $5 AND observed_at < $6
+           GROUP BY 1 ORDER BY 1`,
+          [tenantId, hostId.data, query.data.metric, range.bucketSeconds, range.from, range.to]
+        );
+        await client.query('COMMIT');
+        res.json({
+          hostId: hostId.data,
+          metric: query.data.metric,
+          unit: METRIC_RULES[query.data.metric].unit,
+          from: range.from.toISOString(),
+          to: range.to.toISOString(),
+          bucketSeconds: range.bucketSeconds,
+          points: buckets.rows.map((r) => ({
+            start: (r.start as Date).toISOString(),
+            avg: r.avg as number,
+            min: r.min as number,
+            max: r.max as number,
+            count: r.count as number
+          }))
+        });
       } catch (error) {
         await client.query('ROLLBACK').catch(() => undefined);
         throw error;
