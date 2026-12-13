@@ -269,7 +269,10 @@ test('deletion requests: confirmation, grace period, cancel, and execution of du
     const metrics = await request(baseUrl, 'GET', '/metrics', undefined, 'metrics-test-token');
     assert.equal(metrics.status, 200);
     assert.match(metrics.text, /servitor_database_up 1/);
-    assert.match(metrics.text, /servitor_lifecycle_last_success_timestamp_seconds\{job="tenant_deletion"\} [1-9]/);
+    // Not "job": Prometheus would rename it to exported_job, because the scrape target sets its own job label.
+    assert.match(metrics.text, /servitor_lifecycle_last_success_timestamp_seconds\{lifecycle_job="tenant_deletion"\} [1-9]/);
+    assert.ok(!/servitor_lifecycle_\w+\{job=/.test(metrics.text), 'lifecycle metrics must not use the reserved job label');
+    assert.match(metrics.text, /servitor_retention_enforcement_enabled 0/);
     assert.ok(!metrics.text.includes(a.tenantId) && !metrics.text.includes(b.tenantId), 'no tenant ids in metrics');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

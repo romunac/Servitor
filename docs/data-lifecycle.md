@@ -46,7 +46,7 @@ Deletion also runs as a dry run unless enforcement is on. Operators can preview 
 
 - The API runs retention for every active tenant, then due deletions, every `LIFECYCLE_JOB_INTERVAL_MS` (default 6 h; first run one minute after start). A PostgreSQL advisory lock makes sure only one instance runs them. Set `LIFECYCLE_JOBS_ENABLED=false` to run them from an external scheduler instead (for example cron or a Kubernetes CronJob calling `npm run jobs:prod -- retention --apply`).
 - Every run writes a `lifecycle_job_runs` row: tenant, job, dry run or not, status, start and finish, per-table counts, and an error message on failure. The API logs one `lifecycle_jobs` line per cycle.
-- `/metrics` exposes `servitor_lifecycle_last_success_timestamp_seconds{job}` and `servitor_lifecycle_failed_runs_24h{job}`, with matching alerts in `deploy/monitoring/servitor-alerts.yml`.
+- `/metrics` exposes `servitor_lifecycle_last_success_timestamp_seconds{lifecycle_job}`, `servitor_lifecycle_failed_runs_24h{lifecycle_job}` and `servitor_retention_enforcement_enabled`, with matching alerts in `deploy/monitoring/servitor-alerts.yml`. `ServitorRetentionStale` only fires while enforcement is on, because dry runs never count as a success.
 
 ### Dry run and verification
 

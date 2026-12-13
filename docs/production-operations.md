@@ -6,13 +6,13 @@ Issue #19. This page separates what is **specified**, what is **tested** (in CI 
 
 | Control | Specified | Tested | Deployed |
 |---|---|---|---|
-| API container image (non-root, read-only rootfs, healthcheck) | `services/api/Dockerfile` | Added to CI (`ops` job); not yet built here | No |
+| API container image (non-root, read-only rootfs, healthcheck) | `services/api/Dockerfile` | Built in CI on every change (`ops` job) | No |
 | Production deployment (TLS edge, secrets, least privilege, migrations) | `deploy/production/` | `docker compose config` passes locally and is added to CI; not run end to end | No |
-| TLS 1.2+/1.3 with automatic certificates and HSTS | `deploy/production/Caddyfile` | Not tested (needs a public domain) | No |
+| TLS 1.2+/1.3 with automatic certificates and HSTS | `deploy/production/Caddyfile` | `caddy validate` in CI (`ops` job); certificates not tested (needs a public domain) | No |
 | Secret handling (`*_FILE` secrets, nothing in images or Git) | `services/api/src/config.ts`, compose `secrets:` | Build and compose validation only | No |
 | Database migrations and migration rollback | Below | Migrations re-apply on a restored copy (restore drill) | No |
 | PostgreSQL backup and restore | [Backup and restore](postgres-backup-restore.md) | Restore drill passed locally on 2026-12-10; added to CI (`ops` job) | No production backups configured |
-| Monitoring and alerting | `deploy/monitoring/` | `promtool check rules` and `promtool check config` pass; `/metrics` covered by tests | No |
+| Monitoring and alerting | `deploy/monitoring/` | `promtool check config`, `check rules` and the alert unit tests (`servitor-alerts.test.yml`) run in CI (`ops` job); `/metrics` covered by API tests | No |
 | Data retention and tenant deletion | [Data lifecycle](data-lifecycle.md) | Integration tests | No; enforcement off by default |
 | Email and Web Push delivery | [Alert delivery](alert-delivery.md) | Integration tests; local end-to-end evidence | No provider configured |
 | Agent service, upgrade and rollback | [Agent release](agent-release.md) | Local drill passed on 2026-12-10; added to CI | No installed fleet |
@@ -55,9 +55,10 @@ Migrations are additive and idempotent (`IF NOT EXISTS`, `ON CONFLICT`). The one
 - process, database and Redis status;
 - which notification channels are configured;
 - notification intents by channel and status, and the age of the oldest pending one;
-- the last successful lifecycle job and failed runs in the last 24 hours.
+- whether retention enforcement is on (`servitor_retention_enforcement_enabled`);
+- the last successful lifecycle job and failed runs in the last 24 hours, labelled `lifecycle_job` (`retention` or `tenant_deletion`). The label is not `job`, because Prometheus sets `job` to the scrape job and would rename an exposed `job` label to `exported_job`.
 
-It contains no tenant ids. Use `deploy/monitoring/prometheus.yml` (scrape config plus an external HTTPS probe through a blackbox exporter) and `deploy/monitoring/servitor-alerts.yml`. The runbook for each alert is below.
+It contains no tenant ids. Use `deploy/monitoring/prometheus.yml` (scrape config plus an external HTTPS probe through a blackbox exporter) and `deploy/monitoring/servitor-alerts.yml`. `deploy/monitoring/servitor-alerts.test.yml` holds a unit test for each alert's firing and quiet cases; run it with `promtool test rules deploy/monitoring/servitor-alerts.test.yml` after changing a rule. The runbook for each alert is below.
 
 ### API down
 `ServitorApiDown` or `ServitorPublicEndpointDown`. Check `docker compose ps`, the API logs (`startup_failed`, `request_failed`), and Caddy's logs (certificate or upstream errors). If the API restarts in a loop, check the `migrate` service's exit status.

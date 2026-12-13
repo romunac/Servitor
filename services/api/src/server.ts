@@ -2209,6 +2209,12 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         'gauge',
         (['email', 'webpush'] as const).map((c) => [`{channel="${c}"}`, dispatcher?.channels.includes(c) ? 1 : 0])
       );
+      metric(
+        'servitor_retention_enforcement_enabled',
+        'Lifecycle jobs delete data (1) or only count it as dry runs (0).',
+        'gauge',
+        [['', process.env.RETENTION_ENFORCEMENT_ENABLED === 'true' ? 1 : 0]]
+      );
       if (dbUp) {
         const intents = await db.query(
           `SELECT channel, status, count(*)::int AS n,
@@ -2235,15 +2241,15 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         );
         metric(
           'servitor_lifecycle_last_success_timestamp_seconds',
-          'Unix time of the last successful non-dry-run lifecycle job, by job.',
+          'Unix time of the last successful non-dry-run lifecycle job, by lifecycle_job.',
           'gauge',
-          runs.rows.map((r) => [`{job="${r.job}"}`, Number(r.last_ok)])
+          runs.rows.map((r) => [`{lifecycle_job="${r.job}"}`, Number(r.last_ok)])
         );
         metric(
           'servitor_lifecycle_failed_runs_24h',
-          'Failed lifecycle job runs (any tenant) in the last 24 hours.',
+          'Failed lifecycle job runs (any tenant) in the last 24 hours, by lifecycle_job.',
           'gauge',
-          runs.rows.map((r) => [`{job="${r.job}"}`, Number(r.failed_24h)])
+          runs.rows.map((r) => [`{lifecycle_job="${r.job}"}`, Number(r.failed_24h)])
         );
       }
       res.type('text/plain; version=0.0.4').send(`${lines.join('\n')}\n`);
