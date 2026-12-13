@@ -14,6 +14,11 @@
 #   BENCHMARK_HOST_CLASS=standard-x86_64 EVIDENCE_RUNS=3 \
 #   BENCHMARK_NOTES="idle rack server, ambient ~22C, performance governor" \
 #   bash scripts/collect-host-evidence.sh
+#
+# By default the agent is built from this checkout (needs Go and git). To
+# measure the release installed on the host instead, which needs neither:
+#   SERVITOR_AGENT_BIN=/opt/servitor-agent/current BENCHMARK_HOST_CLASS=... \
+#   bash scripts/collect-host-evidence.sh
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,6 +31,20 @@ fi
 if ! [[ "$runs" =~ ^[1-9][0-9]*$ ]]; then
   echo "EVIDENCE_RUNS must be a positive integer" >&2
   exit 2
+fi
+
+tmp_build=""
+trap 'if [[ -n "$tmp_build" ]]; then rm -rf "$tmp_build"; fi' EXIT
+if [[ -n "${SERVITOR_AGENT_BIN:-}" ]]; then
+  if [[ ! -f "$SERVITOR_AGENT_BIN" || ! -x "$SERVITOR_AGENT_BIN" ]]; then
+    echo "SERVITOR_AGENT_BIN must point at an executable agent binary: $SERVITOR_AGENT_BIN" >&2
+    exit 2
+  fi
+  agent_bin="$SERVITOR_AGENT_BIN"
+else
+  tmp_build="$(mktemp -d)"
+  agent_bin="$tmp_build/servitor-agent"
+  (cd "$repo_root/agent" && go build -trimpath -o "$agent_bin" ./cmd/servitor-agent)
 fi
 
 out="$repo_root/evidence/${host_class}-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -47,8 +66,16 @@ echo "Writing evidence to $out" >&2
   fi
   printf 'logical_cpus=%s\n' "$(getconf _NPROCESSORS_ONLN)"
   printf 'memory_mib=%s\n' "$(awk '/MemTotal:/ { printf "%.0f", $2 / 1024 }' /proc/meminfo)"
-  printf 'agent_commit=%s\n' "$(git -C "$repo_root" rev-parse HEAD)"
-  printf 'go_version=%s\n' "$(go version)"
+  printf 'agent_version=%s\n' "$("$agent_bin" --version)"
+  if [[ -n "${SERVITOR_AGENT_BIN:-}" ]]; then
+    printf 'agent_source=binary\n'
+    printf 'agent_binary=%s\n' "$(readlink -f "$agent_bin")"
+    printf 'agent_sha256=%s\n' "$(sha256sum "$(readlink -f "$agent_bin")" | cut -d' ' -f1)"
+  else
+    printf 'agent_source=source\n'
+    printf 'agent_commit=%s\n' "$(git -C "$repo_root" rev-parse HEAD)"
+    printf 'go_version=%s\n' "$(go version)"
+  fi
   printf 'notes=%s\n' "${BENCHMARK_NOTES:-}"
 } >"$out/host.txt"
 if command -v lscpu >/dev/null 2>&1; then
@@ -59,14 +86,13 @@ if [[ -r /sys/class/dmi/id/product_name ]]; then
   { cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true; cat /sys/class/dmi/id/product_name; } >"$out/dmi.txt"
 fi
 
-agent_bin="$(mktemp -d)/servitor-agent"
-(cd "$repo_root/agent" && go build -trimpath -o "$agent_bin" ./cmd/servitor-agent)
 "$agent_bin" --list-sensors >"$out/sensors.json"
-rm -rf "$(dirname "$agent_bin")"
 
+# Every run measures the same binary the sensor report came from.
 for i in $(seq 1 "$runs"); do
   echo "Benchmark run $i/$runs" >&2
-  BENCHMARK_HOST_CLASS="$host_class" bash "$repo_root/scripts/benchmark-agent.sh" >"$out/benchmark-run-$i.txt"
+  BENCHMARK_HOST_CLASS="$host_class" SERVITOR_AGENT_BIN="$agent_bin" \
+    bash "$repo_root/scripts/benchmark-agent.sh" >"$out/benchmark-run-$i.txt"
 done
 
 python3 - "$out" "$runs" <<'PY' >"$out/summary.md"
@@ -94,7 +120,10 @@ print(f"- Collected (UTC): {host['collected_utc']}")
 print(f"- Distribution / kernel: {host.get('distribution', 'unknown')} / {host['kernel']}")
 print(f"- Logical CPUs / memory: {host['logical_cpus']} / {host['memory_mib']} MiB")
 print(f"- Virtualization: `{virt}`" + ("" if physical else " — **not a physical host; do not record as physical-host evidence**"))
-print(f"- Agent commit: `{host['agent_commit']}`; {host['go_version']}")
+if host.get("agent_source") == "binary":
+    print(f"- Agent: `{host['agent_version']}`, prebuilt binary `{host['agent_binary']}` (sha256 `{host['agent_sha256']}`)")
+else:
+    print(f"- Agent: `{host['agent_version']}`, built from commit `{host['agent_commit']}` with {host['go_version']}")
 print(f"- Runs: {runs} × {results[0]['measurement_seconds']} s measurement after {results[0]['warmup_seconds']} s warmup, interval {results[0]['interval']}")
 print(f"- Notes: {host.get('notes') or '(none recorded)'}\n")
 print("| Measure | Median | Min | Max | Target (goal, not a guarantee) |")
