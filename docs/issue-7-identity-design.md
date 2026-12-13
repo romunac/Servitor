@@ -56,6 +56,7 @@ Additive tables, no changes to existing rows except removing the fixed-tenant in
 ## User auth and RBAC (proposed)
 
 - `POST /v1/auth/login` with email/password → short-lived JWT (15 minutes, issuer/audience/expiry/`kid` validated) plus a rotating refresh token stored hashed in the database. `POST /v1/auth/refresh` rotates the refresh token; `POST /v1/auth/logout` revokes it.
+- `GET /v1/me` (any signed-in user) → the user's id and email and the tenants they belong to, each with its name and the user's role. Tenants scheduled for deletion are left out. The web dashboard uses it to pick a tenant after login.
 - Roles, least privilege (per blueprint §2.5):
   - `read_only_manager`: view fleet, incidents, analytics.
   - `analyst`: all of the above, plus acknowledge/add notes, configure thresholds and alert routes.
