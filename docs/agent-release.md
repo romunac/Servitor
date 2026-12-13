@@ -28,7 +28,8 @@ Use the hardened systemd unit in `deploy/systemd/servitor-agent.service`. It run
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin servitor-agent
 sudo install -m 0644 deploy/systemd/servitor-agent.service /etc/systemd/system/
 sudo install -d -m 0750 /etc/servitor-agent
-printf 'SERVITOR_API=https://api.example.invalid\nSERVITOR_HOST_ID=<host-uuid>\n' | sudo tee /etc/servitor-agent/agent.env
+printf 'SERVITOR_API=https://api.example.invalid\nSERVITOR_HOST_ID=<host-uuid>\n' | sudo tee /etc/servitor-agent/agent.env >/dev/null
+sudo chown root:servitor-agent /etc/servitor-agent/agent.env && sudo chmod 0640 /etc/servitor-agent/agent.env
 sudo install -d -o servitor-agent -g servitor-agent -m 0700 /var/lib/servitor-agent
 # Enroll once, in the foreground, as the service user. Paste the one-time token at the
 # prompt (it stays out of shell history), then stop the agent with Ctrl-C once
@@ -54,10 +55,10 @@ sudo bash scripts/install-agent.sh install-file v0.2.0 servitor-agent-v0.2.0-lin
 
 ## Roll back
 
-Use a previously installed version. Activation validates that the release binary exists before switching the symlink:
+Use a previously installed version (`install-agent.sh list` shows them). Activation validates that the release binary exists before switching the symlink:
 
 ```sh
-sudo bash scripts/install-agent.sh activate v0.1.0
+sudo bash scripts/install-agent.sh activate v0.2.0-rc.2   # the version you are rolling back to
 ```
 
 Then `sudo systemctl restart servitor-agent`, and verify: `/opt/servitor-agent/current --version`, `systemctl status servitor-agent`, and the host's `lastSeenAt`/`agentVersion` in the fleet view. Keep at least one known-good release installed until the rollback is verified.
@@ -73,11 +74,25 @@ Then `sudo systemctl restart servitor-agent`, and verify: `/opt/servitor-agent/c
 
 ```sh
 bash scripts/agent-upgrade-rollback-drill.sh                       # two locally built versions (runs in CI)
-DRILL_MODE=release DRILL_FROM=v0.2.0-rc.1 DRILL_TO=v0.2.0-rc.2 \
+DRILL_MODE=release DRILL_FROM=v0.2.0-rc.2 DRILL_TO=v0.2.0-rc.3 \
   DRILL_PACKAGE_DIR=./downloaded-assets bash scripts/agent-upgrade-rollback-drill.sh   # published assets
 ```
 
+`release` mode needs two published releases. Today only `v0.2.0-rc.2` has assets (the `v0.2.0-rc.1` tag failed CI and was never published), so this example works once `v0.2.0-rc.3` or a later release exists. Every release names its manifest `SHA256SUMS`, so download each release's tarball and manifest into its own folder and combine the manifests into `DRILL_PACKAGE_DIR`:
+
+```sh
+mkdir -p downloaded-assets
+for v in v0.2.0-rc.2 v0.2.0-rc.3; do
+  gh release download "$v" --repo romunac/Servitor --dir "assets-$v" \
+    --pattern "servitor-agent-$v-linux-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" --pattern SHA256SUMS
+  cp "assets-$v"/*.tar.gz downloaded-assets/
+  cat "assets-$v/SHA256SUMS" >>downloaded-assets/SHA256SUMS.all
+done
+```
+
 **Checklist for an installed host** (the drill runs the agent as a child process; on a real host, use the service):
+
+The host needs a Servitor API to enroll against and send telemetry to. Until a production API is deployed (#19), run one with the README's local setup on a machine the host can reach, and point `SERVITOR_API` at it.
 
 1. Record the host profile (`scripts/collect-host-evidence.sh` output), the two release tags, and the artifact checksums.
 2. `install v_old`, then `systemctl restart`. Confirm telemetry arrives with `agentVersion=v_old`, and note `sha256sum /var/lib/servitor-agent/agent-credential`.
