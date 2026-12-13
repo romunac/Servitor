@@ -14,6 +14,7 @@ const DATABASE_URL =
   process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
 const JWT_SECRET = 'test-jwt-secret-for-issue-7';
 const AGENT_TOKEN = 'dev-shared-token-for-tests';
+const METRICS_TOKEN = 'metrics-token-for-tests';
 
 const pool = new pg.Pool({ connectionString: DATABASE_URL, max: 5 });
 let baseUrl = '';
@@ -65,7 +66,7 @@ before(async () => {
   process.env.NODE_ENV = 'test';
   process.env.AGENT_TOKEN = AGENT_TOKEN;
   await applyMigrations();
-  const app = createApp(pool, { jwtSecret: JWT_SECRET });
+  const app = createApp(pool, { jwtSecret: JWT_SECRET, metricsToken: METRICS_TOKEN });
   await new Promise<void>((resolve) => {
     server = app.listen(0, '127.0.0.1', () => resolve());
   });
@@ -241,6 +242,69 @@ test('telemetry stores every sample of a batch once, and a duplicate batch adds 
     assert.equal(row.source, metrics[i].source ?? null);
     assert.equal((row.observedAt as Date).toISOString(), observedAt);
   });
+});
+
+/** Current value of one /metrics series, or 0 when it is absent. */
+async function metricValue(series: string): Promise<number> {
+  const res = await fetch(`${baseUrl}/metrics`, { headers: { authorization: `Bearer ${METRICS_TOKEN}` } });
+  assert.equal(res.status, 200);
+  const line = (await res.text()).split('\n').find((l) => l.startsWith(`${series} `));
+  return line ? Number(line.slice(series.length + 1)) : 0;
+}
+
+test('metrics count telemetry by result, stored samples, ingest time and host heartbeats', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', { email: 'admin@example.com', password: 'password-one', tenantName: 'Acme' });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+  const hostId = randomUUID();
+  const enrollment = await req('POST', '/v1/admin/enrollments', { tenantId, hostId }, adminToken);
+  const enrolled = await req('POST', '/v1/agents/enroll', { enrollmentToken: enrollment.json.enrollmentToken, hostId });
+  const credential = enrolled.json.credential as string;
+
+  const series = {
+    accepted: 'servitor_telemetry_batches_total{result="accepted"}',
+    duplicate: 'servitor_telemetry_batches_total{result="duplicate"}',
+    invalid: 'servitor_telemetry_batches_total{result="invalid"}',
+    unauthorized: 'servitor_telemetry_batches_total{result="unauthorized"}',
+    forbidden: 'servitor_telemetry_batches_total{result="forbidden"}',
+    samples: 'servitor_telemetry_samples_total',
+    timed: 'servitor_telemetry_ingest_duration_seconds_count'
+  };
+  const before: Record<string, number> = {};
+  for (const [k, s] of Object.entries(series)) before[k] = await metricValue(s);
+
+  const body = telemetryBody(hostId);
+  assert.equal((await req('POST', '/v1/telemetry', body, credential)).status, 202);
+  assert.equal((await req('POST', '/v1/telemetry', body, credential)).status, 202);
+  assert.equal((await req('POST', '/v1/telemetry', { not: 'a batch' }, credential)).status, 400);
+  assert.equal((await req('POST', '/v1/telemetry', body)).status, 401);
+  assert.equal((await req('POST', '/v1/telemetry', telemetryBody(randomUUID()), credential)).status, 403);
+
+  const delta = async (k: keyof typeof series) => (await metricValue(series[k])) - before[k];
+  assert.equal(await delta('accepted'), 1);
+  assert.equal(await delta('duplicate'), 1);
+  assert.equal(await delta('invalid'), 1);
+  assert.equal(await delta('unauthorized'), 1);
+  assert.equal(await delta('forbidden'), 1);
+  assert.equal(await delta('samples'), body.metrics.length);
+  assert.equal(await delta('timed'), 2);
+
+  await pool.query(`INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at) VALUES ($1, $2, 't', now() - interval '10 minutes')`, [randomUUID(), tenantId]);
+  await pool.query(`INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at) VALUES ($1, $2, 't', now() - interval '2 hours')`, [randomUUID(), tenantId]);
+  assert.equal(await metricValue('servitor_hosts_by_heartbeat{heartbeat="recent"}'), 1);
+  assert.equal(await metricValue('servitor_hosts_by_heartbeat{heartbeat="late"}'), 1);
+  assert.equal(await metricValue('servitor_hosts_by_heartbeat{heartbeat="lost"}'), 1);
+});
+
+test('every response carries a request id; a safe client id is echoed, others replaced', async () => {
+  const echoed = await fetch(`${baseUrl}/health`, { headers: { 'x-request-id': 'edge-42.a_b' } });
+  assert.equal(echoed.headers.get('x-request-id'), 'edge-42.a_b');
+  const replaced = await fetch(`${baseUrl}/health`, { headers: { 'x-request-id': 'someone@example.com' } });
+  assert.match(replaced.headers.get('x-request-id') ?? '', /^[0-9a-f-]{36}$/);
+  const generated = await fetch(`${baseUrl}/v1/telemetry`, { method: 'POST' });
+  assert.equal(generated.status, 401);
+  assert.match(generated.headers.get('x-request-id') ?? '', /^[0-9a-f-]{36}$/);
 });
 
 test('telemetry without a bearer is refused before its body is validated', async () => {

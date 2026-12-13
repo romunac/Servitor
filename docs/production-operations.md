@@ -56,9 +56,13 @@ Migrations are additive and idempotent (`IF NOT EXISTS`, `ON CONFLICT`). The one
 - which notification channels are configured;
 - notification intents by channel and status, and the age of the oldest pending one;
 - whether retention enforcement is on (`servitor_retention_enforcement_enabled`);
+- telemetry batches by result (`servitor_telemetry_batches_total`, `result` is `accepted`, `duplicate`, `invalid`, `unauthorized`, `forbidden` or `error`), samples stored (`servitor_telemetry_samples_total`), and the time to store an accepted or duplicate batch (`servitor_telemetry_ingest_duration_seconds`, a histogram). These are counted in each API process and start from zero when it restarts. A body that is not JSON or is over the size limit is refused before the route and is not counted;
+- hosts by time since their last accepted batch (`servitor_hosts_by_heartbeat`, `heartbeat` is `recent` under 5 minutes, `late` from 5 to 30 minutes, `lost` after that), across all tenants;
 - the last successful lifecycle job and failed runs in the last 24 hours, labelled `lifecycle_job` (`retention` or `tenant_deletion`). The label is not `job`, because Prometheus sets `job` to the scrape job and would rename an exposed `job` label to `exported_job`.
 
-It contains no tenant ids. Use `deploy/monitoring/prometheus.yml` (scrape config plus an external HTTPS probe through a blackbox exporter) and `deploy/monitoring/servitor-alerts.yml`. `deploy/monitoring/servitor-alerts.test.yml` holds a unit test for each alert's firing and quiet cases; run it with `promtool test rules deploy/monitoring/servitor-alerts.test.yml` after changing a rule. The runbook for each alert is below.
+It contains no tenant ids.
+
+Every response carries an `X-Request-Id` header. The API keeps a client's own `X-Request-Id` when it is 1 to 64 letters, digits, `.`, `_` or `-`, and otherwise makes a new one. The id is in the `request_failed` and `request_rejected` log lines, so a failed request a client reports can be found in the logs. Use `deploy/monitoring/prometheus.yml` (scrape config plus an external HTTPS probe through a blackbox exporter) and `deploy/monitoring/servitor-alerts.yml`. `deploy/monitoring/servitor-alerts.test.yml` holds a unit test for each alert's firing and quiet cases; run it with `promtool test rules deploy/monitoring/servitor-alerts.test.yml` after changing a rule. The runbook for each alert is below.
 
 ### API down
 `ServitorApiDown` or `ServitorPublicEndpointDown`. Check `docker compose ps`, the API logs (`startup_failed`, `request_failed`), and Caddy's logs (certificate or upstream errors). If the API restarts in a loop, check the `migrate` service's exit status.
@@ -80,6 +84,12 @@ It contains no tenant ids. Use `deploy/monitoring/prometheus.yml` (scrape config
 
 ### Notification config
 `ServitorNoNotificationChannel`. No delivery channel is configured, so incidents are recorded but nobody is notified. See [alert delivery configuration](alert-delivery.md#configuration).
+
+### Telemetry errors
+`ServitorTelemetryErrors`. Batches have been answered 500 for 10 minutes, so telemetry is not being stored. Agents keep the batches spooled (bounded at 5 MiB) and resend them, so nothing is lost while the spool has room. Check the API logs for `telemetry_ingest_failed`, and whether `ServitorDatabaseDown` is also firing.
+
+### Telemetry slow
+`ServitorTelemetryIngestSlow`. The 95th percentile time to store a batch has been over 1 second for 15 minutes. Check database load and connection pool use, slow queries on `metric_samples`, and whether retention is keeping the table to its expected size.
 
 ## Pricing and plans
 

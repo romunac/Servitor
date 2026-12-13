@@ -2,7 +2,7 @@ import 'dotenv/config';
 import './config.js';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createClient } from 'redis';
 import { z } from 'zod';
 import {
@@ -25,13 +25,16 @@ import {
 } from './auth.js';
 import { pool as defaultPool } from './store.js';
 import { finalErrorHandler } from './errors.js';
+import { createIngestMetrics, requestIdFrom, telemetryResult } from './metrics.js';
 import { flushErrors, reportError, withMonitor } from './observability.js';
 import {
   evaluateTenant,
   healthState,
   MAX_FUTURE_SKEW_MS,
   MAX_SAMPLE_AGE_MS,
+  OFFLINE_AFTER_MS,
   SENSOR_WINDOW_MS,
+  STALE_AFTER_MS,
   type HealthState
 } from './evaluate.js';
 import { Dispatcher, transportsFromEnv } from './notify.js';
@@ -369,8 +372,17 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const vapidPublicKey = options.vapidPublicKey ?? process.env.VAPID_PUBLIC_KEY;
 
   app.disable('x-powered-by');
+  // Every response carries a request id, also echoed in error logs, so a
+  // client report or a proxy log line can be matched to the API's own log.
+  app.use((req, res, next) => {
+    const requestId = requestIdFrom(req.header('x-request-id'), randomUUID);
+    res.locals.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+    next();
+  });
   app.use(express.json({ limit: '256kb', strict: true }));
   app.set('redis', redis);
+  const ingestMetrics = createIngestMetrics();
 
   const devWarning = devSharedTokenWarning();
   if (devWarning) console.warn(devWarning);
@@ -2324,7 +2336,24 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         'gauge',
         [['', process.env.RETENTION_ENFORCEMENT_ENABLED === 'true' ? 1 : 0]]
       );
+      lines.push(...ingestMetrics.batches.render(), ...ingestMetrics.samples.render(), ...ingestMetrics.duration.render());
       if (dbUp) {
+        // Hosts by time since their last accepted batch, across all tenants.
+        const seen = await db.query(
+          `SELECT count(*) FILTER (WHERE last_seen_at >= now() - make_interval(secs => $1::float8))::int AS recent,
+                  count(*) FILTER (WHERE last_seen_at < now() - make_interval(secs => $1::float8)
+                                     AND last_seen_at >= now() - make_interval(secs => $2::float8))::int AS late,
+                  count(*) FILTER (WHERE last_seen_at < now() - make_interval(secs => $2::float8))::int AS lost
+           FROM hosts`,
+          [STALE_AFTER_MS / 1000, OFFLINE_AFTER_MS / 1000]
+        );
+        const counts = seen.rows[0] as { recent: number; late: number; lost: number };
+        metric(
+          'servitor_hosts_by_heartbeat',
+          'Hosts by time since their last accepted batch: recent (under 5 min), late (5 to 30 min), lost (30 min or more).',
+          'gauge',
+          (['recent', 'late', 'lost'] as const).map((h) => [`{heartbeat="${h}"}`, counts[h]])
+        );
         const intents = await db.query(
           `SELECT channel, status, count(*)::int AS n,
                   COALESCE(EXTRACT(EPOCH FROM now() - min(created_at) FILTER (WHERE status = 'pending')), 0)::float AS oldest
@@ -2377,8 +2406,22 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     return timingSafeEqual(expectedHash, suppliedHash);
   }
 
+  // Counts every telemetry response by result, and times accepted ones.
+  function trackTelemetry(_req: Request, res: Response, next: NextFunction): void {
+    const started = process.hrtime.bigint();
+    res.on('finish', () => {
+      const result = telemetryResult(res.statusCode, res.locals.duplicateBatch === true);
+      ingestMetrics.batches.inc(result);
+      if (result === 'accepted' || result === 'duplicate') {
+        ingestMetrics.duration.observe(Number(process.hrtime.bigint() - started) / 1e9);
+      }
+    });
+    next();
+  }
+
   app.post(
     '/v1/telemetry',
+    trackTelemetry,
     asyncHandler(async (req, res) => {
       // A request without a bearer is refused before its body is validated
       // or a database connection is taken.
@@ -2480,6 +2523,8 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           );
         }
         await client.query('COMMIT');
+        if (inserted.rowCount) ingestMetrics.samples.inc('', batch.metrics.length);
+        res.locals.duplicateBatch = inserted.rowCount === 0;
         // Evaluate alert policies asynchronously (coalesced and bounded):
         // never fail the 202.
         scheduleEvaluation(tenantId);

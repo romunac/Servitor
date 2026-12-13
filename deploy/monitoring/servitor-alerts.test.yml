@@ -165,3 +165,46 @@ tests:
       - eval_time: 55h
         alertname: ServitorRetentionStale
         exp_alerts: []
+
+  - name: Telemetry server errors open a ticket only when they last
+    interval: 1m
+    input_series:
+      # One error at 2m, then none: quiet. Steady errors from 20m: fires.
+      - series: 'servitor_telemetry_batches_total{job="servitor-api", instance="api:8080", result="error"}'
+        values: '0 0 1x18 2+1x30'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ServitorTelemetryErrors
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: ServitorTelemetryErrors
+        exp_alerts:
+          - exp_labels: {job: servitor-api, instance: 'api:8080', result: error, severity: ticket}
+            exp_annotations:
+              summary: Telemetry batches have been failing with server errors for 10 minutes
+              runbook: docs/production-operations.md#telemetry-errors
+
+  - name: Slow ingest opens a ticket; fast ingest stays quiet
+    interval: 1m
+    input_series:
+      # 60 batches a minute. For 20 minutes all finish within 0.1 s, then
+      # every batch takes between 1 and 2.5 s.
+      - series: 'servitor_telemetry_ingest_duration_seconds_bucket{job="servitor-api", instance="api:8080", le="0.1"}'
+        values: '0+60x20 1200x40'
+      - series: 'servitor_telemetry_ingest_duration_seconds_bucket{job="servitor-api", instance="api:8080", le="1"}'
+        values: '0+60x20 1200x40'
+      - series: 'servitor_telemetry_ingest_duration_seconds_bucket{job="servitor-api", instance="api:8080", le="2.5"}'
+        values: '0+60x60'
+      - series: 'servitor_telemetry_ingest_duration_seconds_bucket{job="servitor-api", instance="api:8080", le="+Inf"}'
+        values: '0+60x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ServitorTelemetryIngestSlow
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: ServitorTelemetryIngestSlow
+        exp_alerts:
+          - exp_labels: {instance: 'api:8080', severity: ticket}
+            exp_annotations:
+              summary: 95% of telemetry batches take more than 1 second to store
+              runbook: docs/production-operations.md#telemetry-slow

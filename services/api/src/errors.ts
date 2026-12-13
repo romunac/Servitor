@@ -18,6 +18,7 @@ export function clientErrorStatus(err: unknown): number | undefined {
  * by clients, proxies or error tracking. The response never echoes the error.
  */
 export function finalErrorHandler(err: unknown, _req: Request, res: Response, next: NextFunction): void {
+  const requestId = String(res.locals?.requestId ?? '-');
   if (res.headersSent) {
     // Express closes the connection when a response is already under way.
     next(err);
@@ -26,10 +27,10 @@ export function finalErrorHandler(err: unknown, _req: Request, res: Response, ne
   const message = err instanceof Error ? err.message : String(err);
   const status = clientErrorStatus(err);
   if (status !== undefined) {
-    console.warn('request_rejected', status, message);
+    console.warn('request_rejected', requestId, status, message);
     res.status(status).json({ error: 'invalid_request' });
     return;
   }
-  console.error('request_failed', message);
+  console.error('request_failed', requestId, message);
   res.status(500).json({ error: 'internal_error' });
 }
