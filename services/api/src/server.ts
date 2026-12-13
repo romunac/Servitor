@@ -791,6 +791,32 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     })
   );
 
+  // The signed-in user and the tenants they belong to, so a client (the web
+  // dashboard) can pick a tenant after login without knowing its id.
+  app.get(
+    '/v1/me',
+    asyncHandler(async (req, res) => {
+      const user = await authenticateUser(req, res);
+      if (!user) return;
+      const tenantIds = user.memberships.map((m) => m.tenantId);
+      const tenants = tenantIds.length
+        ? await db.query(
+            `SELECT id, name FROM tenants WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL ORDER BY name, id`,
+            [tenantIds]
+          )
+        : { rows: [] as { id: string; name: string }[] };
+      const roleByTenant = new Map(user.memberships.map((m) => [m.tenantId, m.role]));
+      res.json({
+        user: { id: user.id, email: user.email },
+        tenants: (tenants.rows as { id: string; name: string }[]).map((t) => ({
+          id: t.id,
+          name: t.name,
+          role: roleByTenant.get(t.id)
+        }))
+      });
+    })
+  );
+
   // --- Admin: users, enrollments, agent credentials ---
 
   app.post(

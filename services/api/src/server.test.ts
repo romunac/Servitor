@@ -126,6 +126,44 @@ test('login rejects a wrong password and accepts the right one; refresh rotates'
   assert.equal(afterLogout.status, 401);
 });
 
+test('GET /v1/me returns the signed-in user and only their own tenants', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', {
+    email: 'admin@example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+  await pool.query(`INSERT INTO tenants (name) VALUES ('Other tenant')`);
+
+  const unauthenticated = await req('GET', '/v1/me');
+  assert.equal(unauthenticated.status, 401);
+  const badToken = await req('GET', '/v1/me', undefined, 'not-a-jwt');
+  assert.equal(badToken.status, 401);
+
+  const me = await req('GET', '/v1/me', undefined, adminToken);
+  assert.equal(me.status, 200);
+  assert.deepEqual(me.json.user, { id: (admin.json.user as { id: string }).id, email: 'admin@example.com' });
+  assert.deepEqual(me.json.tenants, [{ id: tenantId, name: 'Acme', role: 'tenant_admin' }]);
+
+  const analyst = await req(
+    'POST',
+    '/v1/admin/users',
+    { tenantId, email: 'analyst@example.com', password: 'password-two', role: 'analyst' },
+    adminToken
+  );
+  assert.equal(analyst.status, 201);
+  const analystLogin = await req('POST', '/v1/auth/login', { email: 'analyst@example.com', password: 'password-two' });
+  const analystMe = await req('GET', '/v1/me', undefined, analystLogin.json.accessToken as string);
+  assert.deepEqual(analystMe.json.tenants, [{ id: tenantId, name: 'Acme', role: 'analyst' }]);
+
+  // A tenant that is being deleted is no longer offered.
+  await pool.query('UPDATE tenants SET deleted_at = now() WHERE id = $1', [tenantId]);
+  const afterDelete = await req('GET', '/v1/me', undefined, adminToken);
+  assert.deepEqual(afterDelete.json.tenants, []);
+});
+
 test('enrollment happy path, replay, expiry, wrong host, and telemetry auth', async () => {
   await resetDb();
   const admin = await req('POST', '/v1/auth/register', {
