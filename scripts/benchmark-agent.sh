@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Measure the agent's CPU and resident memory against a local telemetry stub.
+# By default it builds the agent from this checkout (needs Go). Set
+# SERVITOR_AGENT_BIN to measure an existing binary instead, for example an
+# installed release: SERVITOR_AGENT_BIN=/opt/servitor-agent/current
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,7 +39,18 @@ if ! [[ "$interval" =~ ^[1-9][0-9]*(s|m|h)$ ]]; then
   exit 2
 fi
 
-(cd "$agent_dir" && go build -trimpath -o "$temp_dir/servitor-agent" ./cmd/servitor-agent)
+agent_bin="${SERVITOR_AGENT_BIN:-}"
+if [[ -n "$agent_bin" ]]; then
+  if [[ ! -f "$agent_bin" || ! -x "$agent_bin" ]]; then
+    echo "SERVITOR_AGENT_BIN must point at an executable agent binary: $agent_bin" >&2
+    exit 2
+  fi
+  agent_source=binary
+else
+  (cd "$agent_dir" && go build -trimpath -o "$temp_dir/servitor-agent" ./cmd/servitor-agent)
+  agent_bin="$temp_dir/servitor-agent"
+  agent_source=source
+fi
 
 python3 -u - "$port_file" <<'PY' >"$temp_dir/stub.log" 2>&1 &
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -87,7 +102,7 @@ fi
 
 (
   cd "$agent_dir"
-  SERVITOR_AGENT_TOKEN=benchmark-only exec "$temp_dir/servitor-agent" \
+  SERVITOR_AGENT_TOKEN=benchmark-only exec "$agent_bin" \
     --api "http://127.0.0.1:$port" \
     --host-id 00000000-0000-4000-8000-000000000030 \
     --interval "$interval" \
@@ -174,10 +189,16 @@ for sensor in /sys/class/hwmon/hwmon*/temp*_input /sys/class/thermal/thermal_zon
   fi
 done
 printf 'temperature_sensors=%s\n' "$sensor_count"
-printf 'agent_commit=%s\n' "$(git -C "$repo_root" rev-parse HEAD)"
-printf 'agent_version=%s\n' "$("$temp_dir/servitor-agent" --version)"
+printf 'agent_source=%s\n' "$agent_source"
+if [[ "$agent_source" == source ]]; then
+  printf 'agent_commit=%s\n' "$(git -C "$repo_root" rev-parse HEAD)"
+  printf 'go_version=%s\n' "$(go version)"
+else
+  printf 'agent_binary=%s\n' "$(readlink -f "$agent_bin")"
+  printf 'agent_sha256=%s\n' "$(sha256sum "$(readlink -f "$agent_bin")" | cut -d' ' -f1)"
+fi
+printf 'agent_version=%s\n' "$("$agent_bin" --version)"
 printf 'notes=%s\n' "$notes"
-printf 'go_version=%s\n' "$(go version)"
 printf 'interval=%s\n' "$interval"
 printf 'warmup_seconds=%s\n' "$warmup_seconds"
 printf 'measurement_seconds=%s\n' "$wall_seconds"

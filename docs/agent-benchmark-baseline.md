@@ -50,6 +50,15 @@ BENCHMARK_NOTES="idle 1U server, ambient ~22 C, performance governor, no other a
 bash scripts/collect-host-evidence.sh
 ```
 
+To measure the release that is installed on the host rather than a build of this checkout, set `SERVITOR_AGENT_BIN`. The host then needs only the repository's scripts, Python 3 and curl, not Go or git, and the evidence records the binary's version and SHA-256 so it can be matched to the release's `SHA256SUMS`:
+
+```sh
+SERVITOR_AGENT_BIN=/opt/servitor-agent/current BENCHMARK_HOST_CLASS=standard-x86_64 \
+bash scripts/collect-host-evidence.sh
+```
+
+`scripts/benchmark-agent.sh` takes the same variable.
+
 Each benchmark output now also records start and finish times (UTC), virtualization (`systemd-detect-virt`), CPU governor, load average, agent version and free-text notes. The summary marks any run where `virtualization` is not `none` as **not physical-host evidence**. Review the directory before committing it, and link it from the table below.
 
 ## Measurement status
