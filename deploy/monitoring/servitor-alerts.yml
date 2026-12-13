@@ -50,7 +50,12 @@ groups:
           summary: '{{ $labels.channel }} notifications have been pending for more than 5 minutes'
           runbook: docs/production-operations.md#notification-backlog
       - alert: ServitorNotificationFailures
-        expr: delta(servitor_notification_intents{status="failed"}[30m]) > 0
+        # The series for a channel only appears with its first failed intent,
+        # so delta() alone would miss that first failure.
+        expr: >-
+          delta(servitor_notification_intents{status="failed"}[30m]) > 0
+          or (servitor_notification_intents{status="failed"}
+              unless servitor_notification_intents{status="failed"} offset 30m)
         labels: {severity: ticket}
         annotations:
           summary: '{{ $labels.channel }} notifications ended in failed status in the last 30 minutes'
@@ -66,14 +71,18 @@ groups:
   - name: servitor-lifecycle
     rules:
       - alert: ServitorLifecycleJobFailed
+        # lifecycle_job is retention or tenant_deletion; job is the scrape job.
         expr: servitor_lifecycle_failed_runs_24h > 0
         labels: {severity: ticket}
         annotations:
-          summary: A {{ $labels.job }} job failed in the last 24 hours
+          summary: A {{ $labels.lifecycle_job }} job failed in the last 24 hours
           runbook: docs/data-lifecycle.md#failures-and-retries
       - alert: ServitorRetentionStale
-        # Only meaningful once RETENTION_ENFORCEMENT_ENABLED=true.
-        expr: time() - servitor_lifecycle_last_success_timestamp_seconds{job="retention"} > 2 * 86400
+        # Dry runs never count as a success, so this stays quiet until
+        # RETENTION_ENFORCEMENT_ENABLED=true.
+        expr: >-
+          time() - servitor_lifecycle_last_success_timestamp_seconds{lifecycle_job="retention"} > 2 * 86400
+          and on(instance) servitor_retention_enforcement_enabled == 1
         for: 1h
         labels: {severity: ticket}
         annotations:

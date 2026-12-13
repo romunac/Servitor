@@ -1,0 +1,167 @@
+# Unit tests for servitor-alerts.yml (issue #19). Run them with:
+#   promtool test rules deploy/monitoring/servitor-alerts.test.yml
+# CI runs them in the ops job. Input series carry the labels Prometheus adds
+# when it scrapes the API (job="servitor-api", instance="api:8080").
+rule_files:
+  - servitor-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: API down pages after two minutes
+    interval: 1m
+    input_series:
+      - series: 'up{job="servitor-api", instance="api:8080"}'
+        values: '1 0x6'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ServitorApiDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ServitorApiDown
+        exp_alerts:
+          - exp_labels: {job: servitor-api, instance: 'api:8080', severity: page}
+            exp_annotations:
+              summary: Servitor API is not answering /metrics
+              runbook: docs/production-operations.md#api-down
+
+  - name: Database down pages after one minute
+    interval: 1m
+    input_series:
+      - series: 'servitor_database_up{job="servitor-api", instance="api:8080"}'
+        values: '1 0x3'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ServitorDatabaseDown
+        exp_alerts:
+          - exp_labels: {job: servitor-api, instance: 'api:8080', severity: page}
+            exp_annotations:
+              summary: The API cannot reach PostgreSQL
+              runbook: docs/production-operations.md#database-down
+
+  - name: Backlog pages only for a configured channel
+    interval: 1m
+    input_series:
+      - series: 'servitor_notification_oldest_pending_seconds{job="servitor-api", instance="api:8080", channel="email"}'
+        values: '400x12'
+      - series: 'servitor_notification_channel_configured{job="servitor-api", instance="api:8080", channel="email"}'
+        values: '1x12'
+      - series: 'servitor_notification_oldest_pending_seconds{job="servitor-api", instance="api:8080", channel="webpush"}'
+        values: '900x12'
+      - series: 'servitor_notification_channel_configured{job="servitor-api", instance="api:8080", channel="webpush"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ServitorNotificationBacklog
+        exp_alerts:
+          - exp_labels: {job: servitor-api, instance: 'api:8080', channel: email, severity: page}
+            exp_annotations:
+              summary: email notifications have been pending for more than 5 minutes
+              runbook: docs/production-operations.md#notification-backlog
+
+  - name: The first failed notification on a channel alerts, and so does a later one
+    interval: 1m
+    input_series:
+      # No failed intent until minute 41, then one, then a second from minute 102.
+      - series: 'servitor_notification_intents{job="servitor-api", instance="api:8080", channel="email", status="failed"}'
+        values: '_x40 1x60 2x30'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: ServitorNotificationFailures
+        exp_alerts:
+          - exp_labels: {job: servitor-api, instance: 'api:8080', channel: email, status: failed, severity: ticket}
+            exp_annotations:
+              summary: email notifications ended in failed status in the last 30 minutes
+              runbook: docs/production-operations.md#notification-failures
+      # Still inside the 30 minutes after the first failure.
+      - eval_time: 65m
+        alertname: ServitorNotificationFailures
+        exp_alerts:
+          - exp_labels: {job: servitor-api, instance: 'api:8080', channel: email, status: failed, severity: ticket}
+            exp_annotations:
+              summary: email notifications ended in failed status in the last 30 minutes
+              runbook: docs/production-operations.md#notification-failures
+      - eval_time: 80m
+        alertname: ServitorNotificationFailures
+        exp_alerts: []
+      - eval_time: 105m
+        alertname: ServitorNotificationFailures
+        exp_alerts:
+          - exp_labels: {job: servitor-api, instance: 'api:8080', channel: email, status: failed, severity: ticket}
+            exp_annotations:
+              summary: email notifications ended in failed status in the last 30 minutes
+              runbook: docs/production-operations.md#notification-failures
+
+  - name: No notification channel configured
+    interval: 1m
+    input_series:
+      - series: 'servitor_notification_channel_configured{job="servitor-api", instance="api:8080", channel="email"}'
+        values: '0x20'
+      - series: 'servitor_notification_channel_configured{job="servitor-api", instance="api:8080", channel="webpush"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ServitorNoNotificationChannel
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: No email or Web Push transport is configured; alerts are recorded but not delivered
+              runbook: docs/production-operations.md#notification-config
+
+  - name: A failed lifecycle job names the lifecycle job, not the scrape job
+    interval: 1m
+    input_series:
+      - series: 'servitor_lifecycle_failed_runs_24h{job="servitor-api", instance="api:8080", lifecycle_job="tenant_deletion"}'
+        values: '0 1x3'
+      - series: 'servitor_lifecycle_failed_runs_24h{job="servitor-api", instance="api:8080", lifecycle_job="retention"}'
+        values: '0x4'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ServitorLifecycleJobFailed
+        exp_alerts:
+          - exp_labels: {job: servitor-api, instance: 'api:8080', lifecycle_job: tenant_deletion, severity: ticket}
+            exp_annotations:
+              summary: A tenant_deletion job failed in the last 24 hours
+              runbook: docs/data-lifecycle.md#failures-and-retries
+
+  - name: Retention staleness stays quiet in dry-run mode
+    interval: 1m
+    input_series:
+      # Only dry runs so far: no non-dry-run success is ever recorded.
+      - series: 'servitor_lifecycle_last_success_timestamp_seconds{job="servitor-api", instance="api:8080", lifecycle_job="retention"}'
+        values: '0x3400'
+      - series: 'servitor_retention_enforcement_enabled{job="servitor-api", instance="api:8080"}'
+        values: '0x3400'
+    alert_rule_test:
+      - eval_time: 55h
+        alertname: ServitorRetentionStale
+        exp_alerts: []
+
+  - name: Retention staleness alerts once enforcement is on and no run succeeds
+    interval: 1m
+    input_series:
+      - series: 'servitor_lifecycle_last_success_timestamp_seconds{job="servitor-api", instance="api:8080", lifecycle_job="retention"}'
+        values: '0x3400'
+      - series: 'servitor_retention_enforcement_enabled{job="servitor-api", instance="api:8080"}'
+        values: '1x3400'
+    alert_rule_test:
+      - eval_time: 55h
+        alertname: ServitorRetentionStale
+        exp_alerts:
+          - exp_labels: {job: servitor-api, instance: 'api:8080', lifecycle_job: retention, severity: ticket}
+            exp_annotations:
+              summary: Retention has not completed a non-dry run in 2 days
+              runbook: docs/data-lifecycle.md#failures-and-retries
+
+  - name: Retention staleness stays quiet while runs keep succeeding
+    interval: 1m
+    input_series:
+      # Each sample is the time of a run that finished just now.
+      - series: 'servitor_lifecycle_last_success_timestamp_seconds{job="servitor-api", instance="api:8080", lifecycle_job="retention"}'
+        values: '0+60x3400'
+      - series: 'servitor_retention_enforcement_enabled{job="servitor-api", instance="api:8080"}'
+        values: '1x3400'
+    alert_rule_test:
+      - eval_time: 55h
+        alertname: ServitorRetentionStale
+        exp_alerts: []
