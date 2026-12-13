@@ -16,9 +16,13 @@
 	request_body {
 		max_size 1MB
 	}
-	# /metrics is scraped on the internal network only.
+	# /metrics is scraped on the internal network only. It needs its own
+	# handle block: a bare respond would run after the handle blocks below,
+	# and the dashboard's catch-all would answer it.
 	@metrics path /metrics
-	respond @metrics 404
+	handle @metrics {
+		respond 404
+	}
 
 	@api path /v1/* /health /ready
 	handle @api {
