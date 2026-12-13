@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { randomUUID } from 'node:crypto';
-import { createApp } from './server.js';
+import { createApp, historyWindow, MAX_HISTORY_POINTS } from './server.js';
 import { hashPassword } from './auth.js';
 
 // Integration tests for issue #8 against a real PostgreSQL 16 database.
@@ -216,6 +216,86 @@ test('fleet view distinguishes healthy, stale, offline, and sensor-missing hosts
   assert.equal(history[0].value, 55);
   const missing = await req('GET', `/v1/tenants/${tenantId}/hosts/${randomUUID()}`, undefined, adminToken);
   assert.equal(missing.status, 404);
+});
+
+test('host history: buckets avg/min/max per window and leaves gaps out', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const other = await makeTenant();
+  const hostId = await insertHost(tenantId, 60_000);
+  const batchId = randomUUID();
+  await pool.query('INSERT INTO metric_batches (batch_id, host_id, sequence) VALUES ($1, $2, 1)', [batchId, hostId]);
+  const at = async (name: string, value: number, observedAt: string) =>
+    pool.query(
+      `INSERT INTO metric_samples (tenant_id, host_id, batch_id, name, value, unit, observed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [tenantId, hostId, batchId, name, value, name === 'temperature_c' ? 'celsius' : 'percent', observedAt]
+    );
+  await at('temperature_c', 50, '2026-12-01T10:00:10Z');
+  await at('temperature_c', 60, '2026-12-01T10:04:50Z');
+  // 10:05-10:15 has no samples (host offline): no point for those buckets.
+  await at('temperature_c', 70, '2026-12-01T10:15:00Z');
+  await at('temperature_c', 99, '2026-12-01T11:00:00Z'); // `to` is exclusive
+  await at('cpu_percent', 99, '2026-12-01T10:01:00Z'); // another metric
+
+  const path = `/v1/tenants/${tenantId}/hosts/${hostId}/history`;
+  const window = 'from=2026-12-01T10:00:00Z&to=2026-12-01T11:00:00Z';
+  const res = await req('GET', `${path}?metric=temperature_c&${window}&bucket=300`, undefined, adminToken);
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.unit, 'celsius');
+  assert.equal(res.json.bucketSeconds, 300);
+  assert.deepEqual(res.json.points, [
+    { start: '2026-12-01T10:00:00.000Z', avg: 55, min: 50, max: 60, count: 2 },
+    { start: '2026-12-01T10:15:00.000Z', avg: 70, min: 70, max: 70, count: 1 }
+  ]);
+
+  // Without a bucket, a one-hour window gets the smallest standard width.
+  const auto = await req('GET', `${path}?metric=temperature_c&${window}`, undefined, adminToken);
+  assert.equal(auto.status, 200);
+  assert.equal(auto.json.bucketSeconds, 60);
+  assert.equal((auto.json.points as unknown[]).length, 3);
+
+  // Bad input, unknown host, and another tenant.
+  for (const q of [
+    'metric=disk_percent',
+    `metric=temperature_c&from=2026-12-01T11:00:00Z&to=2026-12-01T10:00:00Z`,
+    `metric=temperature_c&from=2026-01-01T00:00:00Z&to=2026-12-01T00:00:00Z`,
+    `metric=temperature_c&${window}&bucket=30`,
+    `metric=temperature_c&from=not-a-date`
+  ]) {
+    const bad = await req('GET', `${path}?${q}`, undefined, adminToken);
+    assert.equal(bad.status, 400, q);
+  }
+  const unknown = await req('GET', `/v1/tenants/${tenantId}/hosts/${randomUUID()}/history?metric=temperature_c`, undefined, adminToken);
+  assert.equal(unknown.status, 404);
+  const crossTenant = await req('GET', `${path}?metric=temperature_c`, undefined, other.adminToken);
+  assert.equal(crossTenant.status, 403);
+  const otherTenantPath = await req('GET', `/v1/tenants/${other.tenantId}/hosts/${hostId}/history?metric=temperature_c`, undefined, other.adminToken);
+  assert.equal(otherTenantPath.status, 404);
+  const noAuth = await req('GET', `${path}?metric=temperature_c`);
+  assert.equal(noAuth.status, 401);
+});
+
+test('host history window: defaults, bucket choice, and limits', () => {
+  const now = Date.parse('2026-12-13T12:00:00Z');
+  const day = historyWindow({}, now);
+  assert.ok(!('error' in day));
+  assert.equal(day.to.toISOString(), '2026-12-13T12:00:00.000Z');
+  assert.equal(day.from.toISOString(), '2026-12-12T12:00:00.000Z');
+  assert.equal(day.bucketSeconds, 900); // 96 points for a day
+  const week = historyWindow({ from: '2026-12-06T12:00:00Z', to: '2026-12-13T12:00:00Z' }, now);
+  assert.ok(!('error' in week));
+  assert.equal(week.bucketSeconds, 3600); // 168 points for a week
+  const quarter = historyWindow({ from: '2026-09-12T12:00:00Z', to: '2026-12-13T12:00:00Z' }, now);
+  assert.ok(!('error' in quarter));
+  assert.equal(quarter.bucketSeconds, 43200);
+  assert.deepEqual(historyWindow({ from: '2026-12-13T12:00:00Z', to: '2026-12-13T12:00:00Z' }, now), { error: 'invalid_range' });
+  assert.deepEqual(historyWindow({ from: '2026-01-01T00:00:00Z' }, now), { error: 'range_too_long' });
+  const tooFine = historyWindow({ from: '2026-12-01T00:00:00Z', to: '2026-12-13T00:00:00Z', bucket: 60 }, now);
+  assert.deepEqual(tooFine, { error: 'too_many_points' });
+  // An explicit bucket at the limit is accepted.
+  const atLimit = historyWindow({ from: '2026-12-13T00:00:00Z', to: new Date(Date.parse('2026-12-13T00:00:00Z') + MAX_HISTORY_POINTS * 60_000).toISOString(), bucket: 60 }, now);
+  assert.ok(!('error' in atLimit));
 });
 
 test('policy validation, versioning, and role/tenant enforcement', async () => {

@@ -112,6 +112,16 @@ Reads — `read_only_manager` minimum:
   counts by state.
 - `GET /v1/tenants/:tenantId/hosts/:hostId` — host detail with the same
   fields plus metric history (`?metric=temperature_c&from=&to=&limit=`).
+- `GET /v1/tenants/:tenantId/hosts/:hostId/history` — one metric's history
+  summarised for a chart: `?metric=` (required), `from` and `to` (ISO 8601,
+  default the 24 hours up to now; `to` is exclusive; at most 93 days) and
+  `bucket` (seconds, 60 to 86400). Each point is one bucket with `start`,
+  `avg`, `min`, `max` and `count`. Without `bucket` the API picks the
+  smallest of 1 min, 5 min, 15 min, 30 min, 1 h, 3 h, 6 h, 12 h or 1 day that
+  gives at most 240 points (a day is 15-minute buckets, a week 1-hour
+  buckets); an explicit `bucket` that would give more than 1000 points is
+  refused with `too_many_points`. A bucket with no samples is left out, so a
+  chart shows an offline period as a gap rather than a flat line.
 - `GET /v1/tenants/:tenantId/incidents` — list, filterable by
   `?status=&severity=&hostId=`.
 - `GET /v1/tenants/:tenantId/incidents/:incidentId` — detail with notes
