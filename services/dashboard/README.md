@@ -9,7 +9,9 @@ The web dashboard for Servitor: React 19, TypeScript, Vite and Tailwind CSS, tes
 - **Fleet**: hosts by health state (healthy, stale, offline, no temperature sensor) and a table with the latest temperature, CPU and memory, last seen time and agent version. Hosts that need attention come first. The view refreshes every 30 seconds.
 - **Host detail** (`#/hosts/<id>`): current values and 24-hour, 7-day and 30-day history charts for temperature, CPU and memory from `GET /v1/tenants/:tenantId/hosts/:hostId/history`. The line is the average of each interval and the band its minimum and maximum; a gap means the host sent no samples.
 
-Not yet: incidents and policies, and the live fleet stream.
+- **Incidents** (`#/incidents`): active incidents (critical first) and resolved ones, with the host, the reading, the status, the owner and when each opened. An incident (`#/incidents/<id>`) shows its facts, notes and timeline, naming people by email from `GET /v1/tenants/:tenantId/members`. Analysts and tenant admins can acknowledge, assign, change the severity, add notes and resolve (after a confirmation, since resolving cannot be undone); read-only managers see the same without the controls. The incident list refreshes every 30 seconds, and the Incidents tab shows how many are active.
+
+Not yet: alert policies and the live fleet stream.
 
 ## Run it locally
 

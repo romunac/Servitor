@@ -1,50 +1,55 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { ApiClient, FleetSnapshot } from './api';
+import type { ApiClient, FleetSnapshot, Incident, Member } from './api';
 
-// Fleet snapshots are polled. The API's SSE stream (5 s) is the next step;
-// polling keeps the first version simple and works through any proxy.
+// Fleet snapshots and incidents are polled. The API's SSE stream (5 s) is the
+// next step; polling keeps this version simple and works through any proxy.
 export const FLEET_POLL_MS = 30_000;
 
-export interface FleetState {
-  snapshot: FleetSnapshot | null;
+export interface Polled<T> {
+  data: T | null;
   error: unknown;
-  loading: boolean;
   reload: () => void;
 }
 
-export function useFleet(api: ApiClient, tenantId: string, pollMs = FLEET_POLL_MS): FleetState {
-  const [snapshot, setSnapshot] = useState<FleetSnapshot | null>(null);
+/** Load `load()` now and every `pollMs` (0: once); `reload` loads again at once. */
+export function usePolled<T>(load: () => Promise<T>, pollMs: number): Polled<T> {
+  const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const [loading, setLoading] = useState(true);
   const [tick, setTick] = useState(0);
   const reload = useCallback(() => setTick((t) => t + 1), []);
 
   useEffect(() => {
-    setSnapshot(null);
-    setLoading(true);
-  }, [tenantId]);
-
-  useEffect(() => {
     let cancelled = false;
-    api
-      .fleet(tenantId)
+    load()
       .then((next) => {
         if (cancelled) return;
-        setSnapshot(next);
+        setData(next);
         setError(null);
       })
       .catch((caught: unknown) => {
         if (!cancelled) setError(caught);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
-    const timer = setTimeout(reload, pollMs);
+    const timer = pollMs > 0 ? setTimeout(reload, pollMs) : undefined;
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
     };
-  }, [api, tenantId, tick, pollMs, reload]);
+  }, [load, tick, pollMs, reload]);
 
-  return { snapshot, error, loading, reload };
+  return { data, error, reload };
+}
+
+export function useFleet(api: ApiClient, tenantId: string, pollMs = FLEET_POLL_MS): Polled<FleetSnapshot> {
+  const load = useCallback(() => api.fleet(tenantId), [api, tenantId]);
+  return usePolled(load, pollMs);
+}
+
+export function useIncidents(api: ApiClient, tenantId: string, pollMs = FLEET_POLL_MS): Polled<Incident[]> {
+  const load = useCallback(() => api.incidents(tenantId).then((r) => r.incidents), [api, tenantId]);
+  return usePolled(load, pollMs);
+}
+
+export function useMembers(api: ApiClient, tenantId: string): Polled<Member[]> {
+  const load = useCallback(() => api.members(tenantId).then((r) => r.members), [api, tenantId]);
+  return usePolled(load, 0);
 }

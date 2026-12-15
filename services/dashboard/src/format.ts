@@ -1,4 +1,4 @@
-import type { HealthState, MetricName } from './api';
+import type { HealthState, IncidentStatus, MetricName, Severity } from './api';
 
 export const METRICS: Record<MetricName, { label: string; unit: string; digits: number }> = {
   temperature_c: { label: 'Temperature', unit: '°C', digits: 1 },
@@ -58,3 +58,28 @@ export const RANGES: TimeRange[] = [
   { id: '7d', label: '7 days', ms: 7 * DAY },
   { id: '30d', label: '30 days', ms: 30 * DAY }
 ];
+
+export const SEVERITY: Record<Severity, { label: string; text: string; border: string }> = {
+  critical: { label: 'Critical', text: 'text-danger', border: 'border-danger/50' },
+  warning: { label: 'Warning', text: 'text-warn', border: 'border-warn/50' }
+};
+
+export const INCIDENT_STATUS: Record<IncidentStatus, string> = {
+  open: 'Open',
+  in_progress: 'In progress',
+  resolved: 'Resolved'
+};
+
+export function formatDateTime(iso: string): string {
+  const at = new Date(iso);
+  return Number.isFinite(at.getTime())
+    ? at.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
+    : 'unknown';
+}
+
+/** Who a user id is, as people in the tenant know them. */
+export function personLabel(userId: string | null, members: ReadonlyMap<string, string>, meId: string): string {
+  if (!userId) return 'Servitor';
+  if (userId === meId) return 'you';
+  return members.get(userId) ?? `user ${userId.slice(0, 8)}`;
+}
