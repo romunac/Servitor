@@ -128,6 +128,7 @@ Reads — `read_only_manager` minimum:
   and events.
 - `GET /v1/tenants/:tenantId/policies` — list policies with versions.
 - `GET /v1/tenants/:tenantId/audit` — audit history (`?limit=`).
+- `GET /v1/tenants/:tenantId/members` — the tenant's members (`id`, `email`, `role`), so a UI can name who acknowledged or owns an incident and offer assignees.
 - `GET /v1/tenants/:tenantId/fleet/export` — CSV fleet snapshot
   (report/export path, same tenant/role checks).
 - `GET /v1/tenants/:tenantId/fleet/stream` — SSE live subscription:

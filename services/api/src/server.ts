@@ -2007,6 +2007,25 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     })
   );
 
+  // Tenant members, so a client can show who acknowledged or owns an
+  // incident and offer assignees. Any member of the tenant may read it.
+  app.get(
+    '/v1/tenants/:tenantId/members',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const user = await requireTenant(req, res, tenantId, 'read_only_manager');
+      if (!user) return;
+      const members = await db.query(
+        `SELECT u.id, u.email, m.role
+         FROM tenant_memberships m JOIN users u ON u.id = m.user_id
+         WHERE m.tenant_id = $1 ORDER BY u.email`,
+        [tenantId]
+      );
+      res.json({ members: members.rows });
+    })
+  );
+
   app.get(
     '/v1/tenants/:tenantId/audit',
     asyncHandler(async (req, res) => {
