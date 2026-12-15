@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { randomUUID } from 'node:crypto';
 import { createApp, historyWindow, MAX_HISTORY_POINTS } from './server.js';
-import { hashPassword } from './auth.js';
+import { hashPassword, signJwt } from './auth.js';
 
 // Integration tests for issue #8 against a real PostgreSQL 16 database.
 // Requires DATABASE_URL to point at an empty test database (servitor_test).
@@ -83,9 +83,12 @@ async function makeTenant(role: 'analyst' | 'read_only_manager' = 'analyst'): Pr
     'INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)',
     [tenantId, adminId, 'tenant_admin']
   );
-  const adminLogin = await req('POST', '/v1/auth/login', { email: adminEmail, password: 'password-one' });
-  assert.equal(adminLogin.status, 200);
-  const adminToken = adminLogin.json.accessToken as string;
+  // Access tokens are signed directly rather than through /v1/auth/login:
+  // the login route is rate limited per process (50 per 15 minutes), and
+  // logging in twice per tenant here would make every new test eat into that
+  // budget until a later test gets 429. Login itself is covered by
+  // server.test.ts.
+  const adminToken = signJwt(adminId, adminEmail, JWT_SECRET);
 
   const userEmail = `user-${randomUUID()}@example.com`;
   const userId = randomUUID();
@@ -98,9 +101,7 @@ async function makeTenant(role: 'analyst' | 'read_only_manager' = 'analyst'): Pr
     'INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)',
     [tenantId, userId, role]
   );
-  const userLogin = await req('POST', '/v1/auth/login', { email: userEmail, password: 'password-two' });
-  assert.equal(userLogin.status, 200);
-  return { tenantId, adminToken, adminId, userToken: userLogin.json.accessToken as string, userId };
+  return { tenantId, adminToken, adminId, userToken: signJwt(userId, userEmail, JWT_SECRET), userId };
 }
 
 /** Insert a host row directly (enrollment is covered by server.test.ts). */
