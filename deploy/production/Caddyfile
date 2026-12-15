@@ -1,4 +1,6 @@
-# Public TLS edge for the Servitor API (issue #19).
+# Public TLS edge for Servitor (issue #19): the API under /v1, /health and
+# /ready, and the web dashboard (services/dashboard, built into the edge
+# image at /srv/dashboard) for every other path, on one origin.
 {
 	email {$ACME_EMAIL}
 }
@@ -14,14 +16,40 @@
 	request_body {
 		max_size 1MB
 	}
-	# /metrics is scraped on the internal network only.
+	# /metrics is scraped on the internal network only. It needs its own
+	# handle block: a bare respond would run after the handle blocks below,
+	# and the dashboard's catch-all would answer it.
 	@metrics path /metrics
-	respond @metrics 404
+	handle @metrics {
+		respond 404
+	}
 
-	reverse_proxy api:8080 {
-		health_uri /health
-		health_interval 15s
-		# Server-sent events (fleet stream) must not be buffered.
-		flush_interval -1
+	@api path /v1/* /health /ready
+	handle @api {
+		reverse_proxy api:8080 {
+			health_uri /health
+			health_interval 15s
+			# Server-sent events (fleet stream) must not be buffered.
+			flush_interval -1
+		}
+	}
+
+	handle {
+		root * /srv/dashboard
+		header {
+			# The dashboard loads only its own scripts and styles and talks
+			# only to this origin.
+			Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+			X-Frame-Options "DENY"
+			Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		}
+		# Built assets carry a content hash in their names: cache them for a
+		# year. index.html must be revalidated so a deploy takes effect.
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		@notAssets not path /assets/*
+		header @notAssets Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
 	}
 }

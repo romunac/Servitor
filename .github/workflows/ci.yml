@@ -104,6 +104,10 @@ jobs:
         run: bash scripts/verify-postgres-restore.sh
       - name: Build the production API image
         run: docker build -f services/api/Dockerfile --build-arg SENTRY_RELEASE=servitor-api@${{ github.sha }} -t servitor-api:ci services/api
+      - name: Build the public edge image (Caddy and the web dashboard)
+        run: docker build -f services/dashboard/Dockerfile -t servitor-edge:ci services/dashboard
+      - name: Smoke-test the edge (dashboard served, API paths proxied, metrics private)
+        run: bash scripts/smoke-edge.sh servitor-edge:ci
       - name: Check the Prometheus config and alert rules, and run the alert unit tests
         run: |
           promtool() {
