@@ -1,4 +1,5 @@
 import type { FleetHost, FleetSnapshot } from '../api';
+import type { LiveMode } from '../liveFleet';
 import { HEALTH, HEALTH_ORDER, METRIC_ORDER, formatAgo, formatValue, hostLabel } from '../format';
 import { HealthBadge } from './HealthBadge';
 
@@ -10,13 +11,31 @@ export function sortHosts(hosts: FleetHost[]): FleetHost[] {
   );
 }
 
+export function LiveStatus({ mode, generatedAt, now }: { mode: LiveMode; generatedAt: string; now: Date }) {
+  if (mode === 'live') {
+    return (
+      <p className="flex items-center gap-2 font-mono text-xs text-accent" role="status">
+        <span className="h-2 w-2 animate-pulse rounded-full bg-accent" aria-hidden="true" />
+        Live
+      </p>
+    );
+  }
+  return (
+    <p className="font-mono text-xs text-warn" role="status">
+      {mode === 'connecting' ? 'Connecting…' : 'Reconnecting…'} updated {formatAgo(generatedAt, now)}
+    </p>
+  );
+}
+
 export function FleetView({
   snapshot,
   now,
+  liveMode,
   onOpenHost
 }: {
   snapshot: FleetSnapshot;
   now: Date;
+  liveMode: LiveMode;
   onOpenHost: (hostId: string) => void;
 }) {
   const hosts = sortHosts(snapshot.hosts);
@@ -26,7 +45,7 @@ export function FleetView({
         <h1 id="fleet-title" className="text-2xl font-semibold">
           Fleet
         </h1>
-        <p className="font-mono text-xs text-muted">Updated {formatAgo(snapshot.generatedAt, now)}</p>
+        <LiveStatus mode={liveMode} generatedAt={snapshot.generatedAt} now={now} />
       </div>
 
       <dl className="mt-6 grid grid-cols-2 gap-3 md:grid-cols-5">

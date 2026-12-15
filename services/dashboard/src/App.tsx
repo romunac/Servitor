@@ -15,7 +15,8 @@ import { HostView } from './components/HostView';
 import { IncidentDetailView } from './components/IncidentDetailView';
 import { IncidentsView } from './components/IncidentsView';
 import { LoginForm } from './components/LoginForm';
-import { useFleet, useIncidents, useMembers, type Polled } from './useFleet';
+import { useLiveFleet, type LiveMode } from './liveFleet';
+import { useIncidents, useMembers, type Polled } from './useFleet';
 
 type Session = { status: 'checking' } | { status: 'signed_out'; notice?: string } | { status: 'signed_in'; me: Me };
 
@@ -218,7 +219,7 @@ function TenantDashboard({
   meId: string;
   onSessionExpired: () => void;
 }) {
-  const fleet = useFleet(api, tenant.id);
+  const fleet = useLiveFleet(api, tenant.id);
   const incidents = useIncidents(api, tenant.id);
   const members = useMembers(api, tenant.id);
   const now = useNow();
@@ -243,7 +244,7 @@ function TenantDashboard({
 
   if (!fleet.data) {
     if (fleet.error && !(fleet.error instanceof SessionExpiredError)) {
-      return <FleetError error={fleet.error} onRetry={fleet.reload} />;
+      return <FleetError error={fleet.error} onRetry={fleet.restart} />;
     }
     return <p className="text-muted">Loading the fleet…</p>;
   }
@@ -267,9 +268,9 @@ function TenantDashboard({
           )}
         </NavLink>
       </nav>
-      {fleet.error !== null && (
+      {fleet.error !== null && fleet.mode !== 'live' && (
         <p role="status" className="mb-4 rounded border border-warn/40 px-4 py-2 text-sm text-warn">
-          Could not refresh the fleet. Showing the last snapshot.
+          Could not reach the Servitor API. Showing the last snapshot and trying again.
         </p>
       )}
       <RouteView
@@ -279,6 +280,7 @@ function TenantDashboard({
         meId={meId}
         now={now}
         snapshot={snapshot}
+        liveMode={fleet.mode}
         incidents={incidents}
         members={memberList}
         memberNames={memberNames}
@@ -309,6 +311,7 @@ function RouteView({
   meId,
   now,
   snapshot,
+  liveMode,
   incidents,
   members,
   memberNames,
@@ -320,6 +323,7 @@ function RouteView({
   meId: string;
   now: Date;
   snapshot: FleetSnapshot;
+  liveMode: LiveMode;
   incidents: Polled<Incident[]>;
   members: Member[];
   memberNames: ReadonlyMap<string, string>;
@@ -380,7 +384,7 @@ function RouteView({
         />
       );
     case 'fleet':
-      return <FleetView snapshot={snapshot} now={now} onOpenHost={(id) => go(`#/hosts/${id}`)} />;
+      return <FleetView snapshot={snapshot} now={now} liveMode={liveMode} onOpenHost={(id) => go(`#/hosts/${id}`)} />;
   }
 }
 

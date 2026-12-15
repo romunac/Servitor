@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { ApiClient, FleetSnapshot, Incident, Member } from './api';
+import type { ApiClient, Incident, Member } from './api';
 
-// Fleet snapshots and incidents are polled. The API's SSE stream (5 s) is the
-// next step; polling keeps this version simple and works through any proxy.
-export const FLEET_POLL_MS = 30_000;
+// Incidents are polled (the fleet is live, see liveFleet.ts): the API has no
+// incident stream yet.
+export const INCIDENT_POLL_MS = 15_000;
 
 export interface Polled<T> {
   data: T | null;
@@ -39,12 +39,7 @@ export function usePolled<T>(load: () => Promise<T>, pollMs: number): Polled<T> 
   return { data, error, reload };
 }
 
-export function useFleet(api: ApiClient, tenantId: string, pollMs = FLEET_POLL_MS): Polled<FleetSnapshot> {
-  const load = useCallback(() => api.fleet(tenantId), [api, tenantId]);
-  return usePolled(load, pollMs);
-}
-
-export function useIncidents(api: ApiClient, tenantId: string, pollMs = FLEET_POLL_MS): Polled<Incident[]> {
+export function useIncidents(api: ApiClient, tenantId: string, pollMs = INCIDENT_POLL_MS): Polled<Incident[]> {
   const load = useCallback(() => api.incidents(tenantId).then((r) => r.incidents), [api, tenantId]);
   return usePolled(load, pollMs);
 }
