@@ -59,6 +59,64 @@ export interface MetricHistory {
   points: HistoryPoint[];
 }
 
+export type Severity = 'warning' | 'critical';
+export type IncidentStatus = 'open' | 'in_progress' | 'resolved';
+
+export interface Incident {
+  id: string;
+  tenantId: string;
+  hostId: string;
+  ruleKey: string;
+  severity: Severity;
+  status: IncidentStatus;
+  policyId: string | null;
+  policyVersion: number | null;
+  metric: MetricName | null;
+  currentValue: number | null;
+  acknowledgedBy: string | null;
+  acknowledgedAt: string | null;
+  assignedTo: string | null;
+  openedAt: string;
+  resolvedAt: string | null;
+}
+
+export interface IncidentNote {
+  id: string;
+  authorId: string | null;
+  body: string;
+  createdAt: string;
+}
+
+export type IncidentEventType =
+  | 'opened'
+  | 'acknowledged'
+  | 'assigned'
+  | 'severity_changed'
+  | 'note_added'
+  | 'resolved'
+  | 'recovered';
+
+export interface IncidentEvent {
+  id: string;
+  actorId: string | null;
+  eventType: IncidentEventType;
+  fromValue: string | null;
+  toValue: string | null;
+  createdAt: string;
+}
+
+export interface IncidentDetail {
+  incident: Incident;
+  notes: IncidentNote[];
+  events: IncidentEvent[];
+}
+
+export interface Member {
+  id: string;
+  email: string;
+  role: Role;
+}
+
 interface TokenResponse {
   accessToken: string;
   refreshToken: string;
@@ -149,6 +207,38 @@ export class ApiClient {
     return this.get<FleetSnapshot>(`/v1/tenants/${encodeURIComponent(tenantId)}/fleet`);
   }
 
+  incidents(tenantId: string): Promise<{ incidents: Incident[] }> {
+    return this.get(`${tenantPath(tenantId)}/incidents`);
+  }
+
+  incident(tenantId: string, incidentId: string): Promise<IncidentDetail> {
+    return this.get(`${tenantPath(tenantId)}/incidents/${encodeURIComponent(incidentId)}`);
+  }
+
+  members(tenantId: string): Promise<{ members: Member[] }> {
+    return this.get(`${tenantPath(tenantId)}/members`);
+  }
+
+  acknowledgeIncident(tenantId: string, incidentId: string): Promise<unknown> {
+    return this.post(`${incidentPath(tenantId, incidentId)}/acknowledge`, {});
+  }
+
+  assignIncident(tenantId: string, incidentId: string, userId: string): Promise<unknown> {
+    return this.post(`${incidentPath(tenantId, incidentId)}/assign`, { userId });
+  }
+
+  addIncidentNote(tenantId: string, incidentId: string, body: string): Promise<unknown> {
+    return this.post(`${incidentPath(tenantId, incidentId)}/notes`, { body });
+  }
+
+  setIncidentSeverity(tenantId: string, incidentId: string, severity: Severity): Promise<unknown> {
+    return this.post(`${incidentPath(tenantId, incidentId)}/severity`, { severity });
+  }
+
+  resolveIncident(tenantId: string, incidentId: string): Promise<unknown> {
+    return this.post(`${incidentPath(tenantId, incidentId)}/resolve`, {});
+  }
+
   history(tenantId: string, hostId: string, metric: MetricName, from: Date, to: Date): Promise<MetricHistory> {
     const query = new URLSearchParams({ metric, from: from.toISOString(), to: to.toISOString() });
     return this.get<MetricHistory>(
@@ -188,13 +278,21 @@ export class ApiClient {
     return this.refreshing;
   }
 
-  private async get<T>(path: string): Promise<T> {
+  private get<T>(path: string): Promise<T> {
+    return this.request<T>('GET', path);
+  }
+
+  private post<T>(path: string, body: unknown): Promise<T> {
+    return this.request<T>('POST', path, body);
+  }
+
+  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
     if (!this.accessToken) await this.refresh();
-    let response = await this.send(path);
+    let response = await this.send(method, path, body);
     if (response.status === 401) {
       // The access token expired (or the API restarted with a new key): retry once.
       await this.refresh();
-      response = await this.send(path);
+      response = await this.send(method, path, body);
       if (response.status === 401) {
         this.clear();
         throw new SessionExpiredError();
@@ -204,9 +302,21 @@ export class ApiClient {
     return (await response.json()) as T;
   }
 
-  private send(path: string): Promise<Response> {
+  private send(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
+    const headers: Record<string, string> = { authorization: `Bearer ${this.accessToken ?? ''}` };
+    if (body !== undefined) headers['content-type'] = 'application/json';
     return this.fetchImpl(`${this.baseUrl}${path}`, {
-      headers: { authorization: `Bearer ${this.accessToken ?? ''}` }
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body)
     });
   }
+}
+
+function tenantPath(tenantId: string): string {
+  return `/v1/tenants/${encodeURIComponent(tenantId)}`;
+}
+
+function incidentPath(tenantId: string, incidentId: string): string {
+  return `${tenantPath(tenantId)}/incidents/${encodeURIComponent(incidentId)}`;
 }

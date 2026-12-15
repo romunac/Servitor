@@ -1,17 +1,46 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ApiError, SessionExpiredError, type ApiClient, type Me, type TenantMembership } from './api';
+import type { ReactNode } from 'react';
+import {
+  ApiError,
+  SessionExpiredError,
+  type ApiClient,
+  type FleetSnapshot,
+  type Incident,
+  type Me,
+  type Member,
+  type TenantMembership
+} from './api';
 import { FleetView } from './components/FleetView';
 import { HostView } from './components/HostView';
+import { IncidentDetailView } from './components/IncidentDetailView';
+import { IncidentsView } from './components/IncidentsView';
 import { LoginForm } from './components/LoginForm';
-import { useFleet } from './useFleet';
+import { useFleet, useIncidents, useMembers, type Polled } from './useFleet';
 
 type Session = { status: 'checking' } | { status: 'signed_out'; notice?: string } | { status: 'signed_in'; me: Me };
 
 const TENANT_KEY = 'servitor.tenantId';
-const HOST_HASH = /^#\/hosts\/([0-9a-f-]{36})$/i;
+type Route =
+  | { view: 'fleet' }
+  | { view: 'host'; hostId: string }
+  | { view: 'incidents' }
+  | { view: 'incident'; incidentId: string };
 
-function hostFromHash(): string | null {
-  return HOST_HASH.exec(window.location.hash)?.[1] ?? null;
+const UUID = '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})';
+const HOST_HASH = new RegExp(`^#/hosts/${UUID}$`, 'i');
+const INCIDENT_HASH = new RegExp(`^#/incidents/${UUID}$`, 'i');
+
+export function routeFromHash(hash: string): Route {
+  const host = HOST_HASH.exec(hash)?.[1];
+  if (host) return { view: 'host', hostId: host };
+  const incident = INCIDENT_HASH.exec(hash)?.[1];
+  if (incident) return { view: 'incident', incidentId: incident };
+  if (hash === '#/incidents') return { view: 'incidents' };
+  return { view: 'fleet' };
+}
+
+function go(hash: string): void {
+  window.location.hash = hash;
 }
 
 function useNow(intervalMs = 30_000): Date {
@@ -141,7 +170,13 @@ function SignedIn({
         ) : !tenant ? (
           <TenantPicker tenants={me.tenants} onPick={chooseTenant} />
         ) : (
-          <TenantDashboard key={tenant.id} api={api} tenant={tenant} onSessionExpired={onSessionExpired} />
+          <TenantDashboard
+            key={tenant.id}
+            api={api}
+            tenant={tenant}
+            meId={me.user.id}
+            onSessionExpired={onSessionExpired}
+          />
         )}
       </main>
     </div>
@@ -175,18 +210,22 @@ function TenantPicker({ tenants, onPick }: { tenants: TenantMembership[]; onPick
 function TenantDashboard({
   api,
   tenant,
+  meId,
   onSessionExpired
 }: {
   api: ApiClient;
   tenant: TenantMembership;
+  meId: string;
   onSessionExpired: () => void;
 }) {
   const fleet = useFleet(api, tenant.id);
+  const incidents = useIncidents(api, tenant.id);
+  const members = useMembers(api, tenant.id);
   const now = useNow();
-  const [hostId, setHostId] = useState<string | null>(hostFromHash);
+  const [route, setRoute] = useState<Route>(() => routeFromHash(window.location.hash));
 
   useEffect(() => {
-    const sync = () => setHostId(hostFromHash());
+    const sync = () => setRoute(routeFromHash(window.location.hash));
     window.addEventListener('hashchange', sync);
     return () => window.removeEventListener('hashchange', sync);
   }, []);
@@ -199,53 +238,150 @@ function TenantDashboard({
   );
 
   useEffect(() => {
-    if (fleet.error) handleError(fleet.error);
-  }, [fleet.error, handleError]);
+    for (const error of [fleet.error, incidents.error, members.error]) if (error) handleError(error);
+  }, [fleet.error, incidents.error, members.error, handleError]);
 
-  if (!fleet.snapshot) {
+  if (!fleet.data) {
     if (fleet.error && !(fleet.error instanceof SessionExpiredError)) {
       return <FleetError error={fleet.error} onRetry={fleet.reload} />;
     }
     return <p className="text-muted">Loading the fleet…</p>;
   }
 
-  const host = hostId ? fleet.snapshot.hosts.find((h) => h.id === hostId) : undefined;
+  const snapshot = fleet.data;
+  const memberList = members.data ?? [];
+  const memberNames = new Map(memberList.map((m) => [m.id, m.email]));
+  const activeIncidents = (incidents.data ?? []).filter((i) => i.status !== 'resolved').length;
+  const onIncidents = route.view === 'incidents' || route.view === 'incident';
+
   return (
     <>
+      <nav aria-label="Sections" className="mb-6 flex gap-1 border-b border-line">
+        <NavLink href="#" current={!onIncidents}>
+          Fleet
+        </NavLink>
+        <NavLink href="#/incidents" current={onIncidents}>
+          Incidents
+          {activeIncidents > 0 && (
+            <span className="ml-2 rounded-full bg-danger px-2 py-0.5 text-xs font-semibold text-ink">{activeIncidents}</span>
+          )}
+        </NavLink>
+      </nav>
       {fleet.error !== null && (
         <p role="status" className="mb-4 rounded border border-warn/40 px-4 py-2 text-sm text-warn">
           Could not refresh the fleet. Showing the last snapshot.
         </p>
       )}
-      {hostId && !host ? (
-        <div>
-          <p className="text-muted">This host is not in the {tenant.name} fleet.</p>
-          <a href="#" className="mt-2 inline-block text-accent">
-            Back to the fleet
-          </a>
-        </div>
-      ) : host ? (
-        <HostView
-          api={api}
-          tenantId={tenant.id}
-          host={host}
-          now={now}
-          onBack={() => {
-            window.location.hash = '';
-          }}
-          onError={handleError}
-        />
-      ) : (
-        <FleetView
-          snapshot={fleet.snapshot}
-          now={now}
-          onOpenHost={(id) => {
-            window.location.hash = `#/hosts/${id}`;
-          }}
-        />
-      )}
+      <RouteView
+        route={route}
+        api={api}
+        tenant={tenant}
+        meId={meId}
+        now={now}
+        snapshot={snapshot}
+        incidents={incidents}
+        members={memberList}
+        memberNames={memberNames}
+        onError={handleError}
+      />
     </>
   );
+}
+
+function NavLink({ href, current, children }: { href: string; current: boolean; children: ReactNode }) {
+  return (
+    <a
+      href={href}
+      aria-current={current ? 'page' : undefined}
+      className={`-mb-px flex items-center border-b-2 px-4 py-2 text-sm ${
+        current ? 'border-accent text-text' : 'border-transparent text-muted hover:text-text'
+      }`}
+    >
+      {children}
+    </a>
+  );
+}
+
+function RouteView({
+  route,
+  api,
+  tenant,
+  meId,
+  now,
+  snapshot,
+  incidents,
+  members,
+  memberNames,
+  onError
+}: {
+  route: Route;
+  api: ApiClient;
+  tenant: TenantMembership;
+  meId: string;
+  now: Date;
+  snapshot: FleetSnapshot;
+  incidents: Polled<Incident[]>;
+  members: Member[];
+  memberNames: ReadonlyMap<string, string>;
+  onError: (error: unknown) => void;
+}) {
+  switch (route.view) {
+    case 'host': {
+      const host = snapshot.hosts.find((h) => h.id === route.hostId);
+      if (!host) {
+        return (
+          <div>
+            <p className="text-muted">This host is not in the {tenant.name} fleet.</p>
+            <a href="#" className="mt-2 inline-block text-accent">
+              Back to the fleet
+            </a>
+          </div>
+        );
+      }
+      return <HostView api={api} tenantId={tenant.id} host={host} now={now} onBack={() => go('')} onError={onError} />;
+    }
+    case 'incidents':
+      if (!incidents.data) {
+        return incidents.error && !(incidents.error instanceof SessionExpiredError) ? (
+          <div role="alert">
+            <p className="text-danger">Could not load incidents from the Servitor API.</p>
+            <button type="button" onClick={incidents.reload} className="mt-2 text-sm text-accent">
+              Try again
+            </button>
+          </div>
+        ) : (
+          <p className="text-muted">Loading incidents…</p>
+        );
+      }
+      return (
+        <IncidentsView
+          incidents={incidents.data}
+          hosts={snapshot.hosts}
+          members={memberNames}
+          meId={meId}
+          now={now}
+          onOpen={(id) => go(`#/incidents/${id}`)}
+        />
+      );
+    case 'incident':
+      return (
+        <IncidentDetailView
+          key={route.incidentId}
+          api={api}
+          tenantId={tenant.id}
+          incidentId={route.incidentId}
+          canAct={tenant.role !== 'read_only_manager'}
+          members={members}
+          meId={meId}
+          hosts={snapshot.hosts}
+          onBack={() => go('#/incidents')}
+          onChanged={incidents.reload}
+          onError={onError}
+        />
+      );
+    case 'fleet':
+      return <FleetView snapshot={snapshot} now={now} onOpenHost={(id) => go(`#/hosts/${id}`)} />;
+  }
 }
 
 function FleetError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
