@@ -566,6 +566,30 @@ test('incident workflow: acknowledge, assign, notes, severity, resolve', async (
   assert.equal(lateAck.status, 400);
 });
 
+test('tenant members are listed with their roles, to members of that tenant only', async () => {
+  await resetDb();
+  const t = await makeTenant('read_only_manager');
+  const other = await makeTenant('analyst');
+
+  const listed = await req('GET', `/v1/tenants/${t.tenantId}/members`, undefined, t.userToken);
+  assert.equal(listed.status, 200);
+  const members = listed.json.members as { id: string; email: string; role: string }[];
+  assert.deepEqual(
+    members.map((m) => [m.id, m.role]).sort(),
+    [
+      [t.adminId, 'tenant_admin'],
+      [t.userId, 'read_only_manager']
+    ].sort()
+  );
+  assert.ok(members.every((m) => m.email.endsWith('@example.com')));
+  assert.ok(members.every((m) => !('password_hash' in m) && !('passwordHash' in m)));
+
+  const cross = await req('GET', `/v1/tenants/${t.tenantId}/members`, undefined, other.userToken);
+  assert.equal(cross.status, 403);
+  const anonymous = await req('GET', `/v1/tenants/${t.tenantId}/members`);
+  assert.equal(anonymous.status, 401);
+});
+
 test('audit history is append-only and readable per tenant', async () => {
   await resetDb();
   const { tenantId, adminToken } = await makeTenant();
