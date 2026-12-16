@@ -424,6 +424,46 @@ test('sustained-duration conditions gate incident opening', async () => {
   assert.equal(evaluated.json.incidentsOpened, 1);
 });
 
+/** One agent batch: several temperature sensors sharing a batch id. */
+async function insertSensorBatch(tenantId: string, hostId: string, values: number[], observedAgoMs: number): Promise<void> {
+  const batchId = randomUUID();
+  await pool.query('INSERT INTO metric_batches (batch_id, host_id, sequence) VALUES ($1, $2, 1)', [batchId, hostId]);
+  for (const [i, value] of values.entries()) {
+    await pool.query(
+      `INSERT INTO metric_samples (tenant_id, host_id, batch_id, name, value, unit, source, observed_at)
+       VALUES ($1, $2, $3, 'temperature_c', $4, 'celsius', $5, now() - ($6 || ' milliseconds')::interval)`,
+      [tenantId, hostId, batchId, value, `hwmon0/coretemp/Core ${i}`, String(observedAgoMs)]
+    );
+  }
+}
+
+test('sustained conditions hold over a dense window of multi-sensor batches', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const hostId = await insertHost(tenantId, 60_000);
+  await makePolicy(tenantId, adminToken, { warningThreshold: 70, criticalThreshold: 80, hysteresis: 0, sustainedSeconds: 300 });
+
+  // A real agent: one batch every 5 s, ten sensors per batch, for 400 s.
+  // The hottest sensor breaches the whole time; the others stay cool.
+  const cool = Array.from({ length: 9 }, () => 40);
+  for (let ago = 400_000; ago >= 5_000; ago -= 5_000) {
+    await insertSensorBatch(tenantId, hostId, [75, ...cool], ago);
+  }
+  let evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsOpened, 1);
+  const incidents = await listIncidents(tenantId, adminToken);
+  assert.equal(incidents[0].severity, 'warning');
+
+  // A second host whose hottest sensor dipped below warning inside the
+  // window does not open an incident.
+  const dipped = await insertHost(tenantId, 60_000);
+  for (let ago = 400_000; ago >= 5_000; ago -= 5_000) {
+    await insertSensorBatch(tenantId, dipped, [ago === 100_000 ? 60 : 75, ...cool], ago);
+  }
+  evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsOpened, 0);
+});
+
 test('notification intents are deduped and stay pending without a transport', async () => {
   await resetDb();
   const { tenantId, adminToken } = await makeTenant();
