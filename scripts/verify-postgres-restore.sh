@@ -18,7 +18,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-migrations=(001_initial.sql 002_identity.sql 003_dashboard.sql 004_delivery_lifecycle.sql)
+migrations=(001_initial.sql 002_identity.sql 003_dashboard.sql 004_delivery_lifecycle.sql 005_hot_path_indexes.sql)
 suffix="$(date +%s)_$$"
 src_db="servitor_drill_src_$suffix"
 dst_db="servitor_drill_dst_$suffix"

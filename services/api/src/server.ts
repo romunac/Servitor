@@ -106,6 +106,7 @@ const METRIC_RULES = {
   cpu_percent: { unit: 'percent', min: 0, max: 100 },
   memory_percent: { unit: 'percent', min: 0, max: 100 }
 } as const;
+const METRIC_NAMES = Object.keys(METRIC_RULES);
 const metric = z
   .object({
     name: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
@@ -247,10 +248,19 @@ async function fleetSnapshot(
        WHERE tenant_id = $1 AND observed_at >= $2 GROUP BY host_id, name`,
       [tenantId, windowStart]
     );
+    // One index probe per host and metric (samples_host_metric_time_idx)
+    // rather than sorting the tenant's whole sample history.
     const latest = await client.query(
-      `SELECT DISTINCT ON (host_id, name) host_id AS "hostId", name, value, observed_at AS "observedAt"
-       FROM metric_samples WHERE tenant_id = $1 ORDER BY host_id, name, observed_at DESC`,
-      [tenantId]
+      `SELECT h.id AS "hostId", m.name, s.value, s.observed_at AS "observedAt"
+       FROM hosts h
+       CROSS JOIN unnest($2::text[]) AS m(name)
+       CROSS JOIN LATERAL (
+         SELECT value, observed_at FROM metric_samples
+         WHERE tenant_id = $1 AND host_id = h.id AND name = m.name
+         ORDER BY observed_at DESC LIMIT 1
+       ) s
+       WHERE h.tenant_id = $1`,
+      [tenantId, METRIC_NAMES]
     );
     await client.query('COMMIT');
 
