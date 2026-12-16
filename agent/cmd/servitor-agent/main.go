@@ -130,9 +130,20 @@ type deliveryState struct {
 // a reason that may pass (network error, 5xx, 429, revoked or mismatched
 // credential) is spooled for a later attempt; a batch the server rejected as
 // invalid is dropped, because resending it can never succeed.
+//
+// While older batches are still waiting in the spool because the API is
+// unreachable, payload is appended behind them without being sent: that
+// keeps batches in order, and spends one request timeout per tick instead of
+// two, so a slow outage does not stretch the sample interval.
 func (d *deliveryState) deliver(api, credential, spoolPath string, payload []byte, client *http.Client) {
 	flushErr := flush(api, credential, spoolPath, client)
-	sendErr := send(api, credential, payload, client)
+	var sendErr error
+	var blocked *spoolBlockedError
+	if errors.As(flushErr, &blocked) {
+		sendErr = blocked
+	} else {
+		sendErr = send(api, credential, payload, client)
+	}
 	var rejected *rejectedError
 	switch {
 	case sendErr == nil:
@@ -338,6 +349,16 @@ func loadCredential(path string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
+// spoolBlockedError reports that flush stopped at a spooled batch the API
+// did not accept for a reason that may pass (network error, 5xx, 429, 401),
+// so the spool still holds batches waiting to be delivered.
+type spoolBlockedError struct {
+	err error
+}
+
+func (e *spoolBlockedError) Error() string { return e.err.Error() }
+func (e *spoolBlockedError) Unwrap() error { return e.err }
+
 // rejectedError reports a batch the server refused as malformed or too
 // large. Sending the same bytes again cannot succeed.
 type rejectedError struct {
@@ -396,12 +417,21 @@ func appendBounded(path string, data []byte, limit int64) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, err = fmt.Fprintf(f, "%s\n", data)
+	// A crash mid-write can leave the last line without its newline; start
+	// a new line so this batch is not glued onto the cut-short one.
+	prefix := ""
+	if info != nil && info.Size() > 0 {
+		last := make([]byte, 1)
+		if _, err := f.ReadAt(last, info.Size()-1); err == nil && last[0] != '\n' {
+			prefix = "\n"
+		}
+	}
+	_, err = fmt.Fprintf(f, "%s%s\n", prefix, data)
 	return err
 }
 
@@ -434,11 +464,16 @@ func flush(api, token, path string, client *http.Client) error {
 			if dropped > 0 {
 				log.Printf("dropped %d spooled batches the server rejected as invalid", dropped)
 			}
-			remainder := bytes.Join(lines[i:], []byte("\n"))
-			if werr := writePrivateFile(path, append(remainder, '\n')); werr != nil {
-				return werr
+			// Rewrite the spool only when something left it: during an
+			// outage the first batch fails on every tick, and rewriting (and
+			// syncing) up to spoolLimit bytes each time would only wear the disk.
+			if i > 0 {
+				remainder := bytes.Join(lines[i:], []byte("\n"))
+				if werr := writePrivateFile(path, append(remainder, '\n')); werr != nil {
+					return werr
+				}
 			}
-			return err
+			return &spoolBlockedError{err: err}
 		}
 	}
 	if dropped > 0 {
