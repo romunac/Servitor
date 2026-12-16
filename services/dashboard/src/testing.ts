@@ -22,6 +22,7 @@ export interface Call {
   method: string;
   authorization: string | null;
   body: unknown;
+  signal: AbortSignal | null;
 }
 
 /** A fetch that records calls and answers with `route(call)`. */
@@ -33,10 +34,32 @@ export function scriptedFetch(route: (call: Call) => Response | Promise<Response
       url: input,
       method: init?.method ?? 'GET',
       authorization: headers.get('authorization'),
-      body: typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined
+      body: typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined,
+      signal: init?.signal ?? null
     };
     calls.push(call);
     return route(call);
   };
   return { calls, fetchImpl };
+}
+
+/**
+ * A text/event-stream response that sends `chunks` and then ends, or stays
+ * open until `signal` aborts when `keepOpen` is set (like a live stream).
+ */
+export function sseResponse(chunks: string[], options: { keepOpen?: boolean; signal?: AbortSignal | null } = {}): Response {
+  const encoder = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+      if (!options.keepOpen) {
+        controller.close();
+        return;
+      }
+      options.signal?.addEventListener('abort', () => controller.error(new DOMException('aborted', 'AbortError')), {
+        once: true
+      });
+    }
+  });
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 }

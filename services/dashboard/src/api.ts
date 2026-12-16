@@ -239,6 +239,52 @@ export class ApiClient {
     return this.post(`${incidentPath(tenantId, incidentId)}/resolve`, {});
   }
 
+  /**
+   * Follow the fleet's server-sent event stream, calling `onSnapshot` for each
+   * snapshot (one on connect, then one every 5 s). Resolves with the reason
+   * the server ended the stream ('token_expired', 'forbidden'), or 'closed'
+   * when the connection ended without one. EventSource cannot send a bearer
+   * token, so this reads the stream with fetch.
+   */
+  async streamFleet(
+    tenantId: string,
+    onSnapshot: (snapshot: FleetSnapshot) => void,
+    signal: AbortSignal
+  ): Promise<string> {
+    const path = `${tenantPath(tenantId)}/fleet/stream`;
+    if (!this.accessToken) await this.refresh();
+    let response = await this.openStream(path, signal);
+    if (response.status === 401) {
+      await this.refresh();
+      response = await this.openStream(path, signal);
+      if (response.status === 401) {
+        this.clear();
+        throw new SessionExpiredError();
+      }
+    }
+    if (!response.ok) throw new ApiError(response.status, await errorCode(response));
+    if (!response.body) return 'closed';
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return 'closed';
+        buffer += decoder.decode(value, { stream: true });
+        const parsed = parseSse(buffer);
+        buffer = parsed.rest;
+        for (const event of parsed.events) {
+          if (event.event === 'end') return endReason(event.data);
+          if (event.event === 'message' && event.data) onSnapshot(JSON.parse(event.data) as FleetSnapshot);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
   history(tenantId: string, hostId: string, metric: MetricName, from: Date, to: Date): Promise<MetricHistory> {
     const query = new URLSearchParams({ metric, from: from.toISOString(), to: to.toISOString() });
     return this.get<MetricHistory>(
@@ -302,6 +348,13 @@ export class ApiClient {
     return (await response.json()) as T;
   }
 
+  private openStream(path: string, signal: AbortSignal): Promise<Response> {
+    return this.fetchImpl(`${this.baseUrl}${path}`, {
+      headers: { authorization: `Bearer ${this.accessToken ?? ''}`, accept: 'text/event-stream' },
+      signal
+    });
+  }
+
   private send(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.accessToken ?? ''}` };
     if (body !== undefined) headers['content-type'] = 'application/json';
@@ -319,4 +372,46 @@ function tenantPath(tenantId: string): string {
 
 function incidentPath(tenantId: string, incidentId: string): string {
   return `${tenantPath(tenantId)}/incidents/${encodeURIComponent(incidentId)}`;
+}
+
+export interface SseEvent {
+  event: string;
+  data: string;
+}
+
+/**
+ * Split complete server-sent events off the front of `buffer`. Returns the
+ * events and the unfinished remainder to keep for the next chunk. Handles
+ * LF and CRLF line ends, multi-line data and comment lines.
+ */
+export function parseSse(buffer: string): { events: SseEvent[]; rest: string } {
+  // A chunk may end between the CR and LF of one line break: keep that CR.
+  const heldCr = buffer.endsWith('\r');
+  const normalized = (heldCr ? buffer.slice(0, -1) : buffer).replace(/\r\n?/g, '\n');
+  const blocks = normalized.split('\n\n');
+  const rest = (blocks.pop() ?? '') + (heldCr ? '\r' : '');
+  const events: SseEvent[] = [];
+  for (const block of blocks) {
+    let event = 'message';
+    const data: string[] = [];
+    for (const line of block.split('\n')) {
+      if (!line || line.startsWith(':')) continue;
+      const colon = line.indexOf(':');
+      const field = colon === -1 ? line : line.slice(0, colon);
+      const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '');
+      if (field === 'event') event = value;
+      else if (field === 'data') data.push(value);
+    }
+    if (data.length || event !== 'message') events.push({ event, data: data.join('\n') });
+  }
+  return { events, rest };
+}
+
+function endReason(data: string): string {
+  try {
+    const parsed = JSON.parse(data) as { reason?: unknown };
+    return typeof parsed.reason === 'string' ? parsed.reason : 'closed';
+  } catch {
+    return 'closed';
+  }
 }
