@@ -11,7 +11,7 @@ The web dashboard for Servitor: React 19, TypeScript, Vite and Tailwind CSS, tes
 
 - **Incidents** (`#/incidents`): active incidents (critical first) and resolved ones, with the host, the reading, the status, the owner and when each opened. An incident (`#/incidents/<id>`) shows its facts, notes and timeline, naming people by email from `GET /v1/tenants/:tenantId/members`. Analysts and tenant admins can acknowledge, assign, change the severity, add notes and resolve (after a confirmation, since resolving cannot be undone); read-only managers see the same without the controls. The incident list refreshes every 15 seconds (the API has no incident stream yet), and the Incidents tab shows how many are active.
 
-Not yet: alert policies.
+- **Alert policies** (`#/policies`): every policy with its metric, warning and critical thresholds, how long a breach must last, hysteresis, state and version. Tenant admins can add a policy, edit one and turn it on or off; the form checks the same rules as the API (critical above warning, hysteresis smaller than the gap between them, whole seconds up to a day) before sending. Other roles see the list only.
 
 ## Run it locally
 
