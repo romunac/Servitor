@@ -133,10 +133,12 @@ export async function dispatchDue(db: Db, transports: Transport[], options: Disp
        FOR UPDATE SKIP LOCKED
      )
      RETURNING id, tenant_id AS "tenantId", incident_id AS "incidentId", channel, dedup_key AS "dedupKey",
-               attempt_count AS "attemptCount", completed_recipients AS "completedRecipients", sent_at AS "sentAt"`,
+               attempt_count AS "attemptCount", completed_recipients AS "completedRecipients", sent_at AS "sentAt",
+               locked_until AS "lockedUntil"`,
     [now, lockMs, [...byChannel.keys()], batchSize]
   );
   result.claimed = claimed.rowCount ?? 0;
+  const startedAt = Date.now();
 
   for (const intent of claimed.rows as {
     id: string;
@@ -147,6 +149,7 @@ export async function dispatchDue(db: Db, transports: Transport[], options: Disp
     attemptCount: number;
     completedRecipients: string[];
     sentAt: Date | null;
+    lockedUntil: Date;
   }[]) {
     const transport = byChannel.get(intent.channel)!;
     const outcome = await deliverIntent(db, transport, intent, {
@@ -154,7 +157,10 @@ export async function dispatchDue(db: Db, transports: Transport[], options: Disp
       maxAttempts,
       baseBackoffMs,
       maxBackoffMs,
-      appBaseUrl
+      appBaseUrl,
+      // The batch shares one claim time; a lease renewed later in the batch
+      // runs from the time that has passed since, on the same clock.
+      leaseUntil: () => new Date(now.getTime() + (Date.now() - startedAt) + lockMs)
     });
     result[outcome] += 1;
   }
@@ -173,12 +179,42 @@ async function deliverIntent(
     attemptCount: number;
     completedRecipients: string[];
     sentAt: Date | null;
+    lockedUntil: Date;
   },
-  opts: { now: Date; maxAttempts: number; baseBackoffMs: number; maxBackoffMs: number; appBaseUrl: string | null }
+  opts: {
+    now: Date;
+    maxAttempts: number;
+    baseBackoffMs: number;
+    maxBackoffMs: number;
+    appBaseUrl: string | null;
+    leaseUntil: () => Date;
+  }
 ): Promise<'sent' | 'failed' | 'retrying' | 'suppressed'> {
   const { tenantId } = intent;
   const client = await db.connect();
+  // The intent's lease, identified by its locked_until value. Every write
+  // checks it is still ours and extends it. A batch of intents is delivered
+  // one after another, and a slow provider can outlast the lease: another
+  // dispatcher may then claim the intent, and this one must stop instead of
+  // sending to the recipients that the other is now handling.
+  const lease = { until: intent.lockedUntil };
+  const renew = async (extra = '', params: unknown[] = []): Promise<boolean> => {
+    const next = opts.leaseUntil();
+    const renewed = await client.query(
+      `UPDATE notification_intents SET locked_until = $3${extra}
+       WHERE id = $1 AND tenant_id = $2 AND locked_until = $4 RETURNING locked_until AS "lockedUntil"`,
+      [intent.id, tenantId, next, lease.until, ...params]
+    );
+    if (!renewed.rowCount) return false;
+    lease.until = renewed.rows[0].lockedUntil as Date;
+    return true;
+  };
+  const leaseLost = (): 'retrying' => {
+    console.warn('notification_lease_lost', { intentId: intent.id });
+    return 'retrying';
+  };
   try {
+    if (!(await renew())) return leaseLost();
     // Read everything for this intent inside its own tenant scope.
     await client.query('BEGIN');
     await client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', tenantId]);
@@ -211,7 +247,7 @@ async function deliverIntent(
     await client.query('COMMIT');
 
     if (incident.rowCount === 0) {
-      await finish(client, intent, 'suppressed', 'incident not found for tenant', opts.now);
+      await finish(client, intent, lease.until, 'suppressed', 'incident not found for tenant', opts.now);
       await recordAttempt(client, intent, { outcome: 'skipped', detail: 'incident not found for tenant', provider: transport.provider });
       return 'suppressed';
     }
@@ -219,11 +255,11 @@ async function deliverIntent(
     const pending = recipients.filter((r) => !completed.has(r.key));
     if (recipients.length === 0 || pending.length === 0) {
       if (intent.sentAt || completed.size > 0) {
-        await finish(client, intent, intent.sentAt ? 'sent' : 'failed', intent.sentAt ? null : 'all recipients rejected', opts.now);
+        await finish(client, intent, lease.until, intent.sentAt ? 'sent' : 'failed', intent.sentAt ? null : 'all recipients rejected', opts.now);
         return intent.sentAt ? 'sent' : 'failed';
       }
       await recordAttempt(client, intent, { outcome: 'skipped', detail: 'no recipients configured for channel', provider: transport.provider });
-      await finish(client, intent, 'suppressed', 'no recipients configured for channel', opts.now);
+      await finish(client, intent, lease.until, 'suppressed', 'no recipients configured for channel', opts.now);
       return 'suppressed';
     }
 
@@ -257,13 +293,18 @@ async function deliverIntent(
     let newlySent = 0;
     let retryable = 0;
     let lastError: string | null = null;
-    const newlyCompleted: string[] = [];
+    const completedNow: string[] = [];
     for (const recipient of pending) {
       const started = Date.now();
       try {
         const receipt = await transport.send(message, recipient);
         newlySent += 1;
-        newlyCompleted.push(recipient.key);
+        // Recorded at once, so a later failure in this run, or another
+        // dispatcher taking over, does not send to this recipient again.
+        const kept = await renew(
+          `, completed_recipients = completed_recipients || ARRAY[$5::text], sent_at = COALESCE(sent_at, $6::timestamptz)`,
+          [recipient.key, opts.now]
+        );
         await recordAttempt(client, intent, {
           outcome: 'sent',
           recipient: recipient.key,
@@ -272,13 +313,15 @@ async function deliverIntent(
           durationMs: Date.now() - started,
           detail: 'accepted by provider'
         });
+        if (!kept) return leaseLost();
+        continue;
       } catch (error) {
         const err = error instanceof DeliveryError ? error : new DeliveryError(error instanceof Error ? error.message : String(error), { retryable: true });
         lastError = truncate(err.message);
         if (err.retryable) {
           retryable += 1;
         } else {
-          newlyCompleted.push(recipient.key);
+          completedNow.push(recipient.key);
           if (err.gone && recipient.kind === 'webpush') {
             await client.query('DELETE FROM webpush_subscriptions WHERE id = $1 AND tenant_id = $2', [recipient.subscriptionId, tenantId]);
           }
@@ -291,34 +334,37 @@ async function deliverIntent(
           detail: lastError
         });
       }
+      const renewed = await renew(
+        completedNow.length ? `, completed_recipients = completed_recipients || $5::text[]` : '',
+        completedNow.length ? [completedNow.splice(0)] : []
+      );
+      if (!renewed) return leaseLost();
     }
 
     const everSent = intent.sentAt !== null || newlySent > 0;
     const attemptCount = intent.attemptCount + 1;
-    await client.query(
-      `UPDATE notification_intents
-       SET completed_recipients = completed_recipients || $3::text[],
-           sent_at = COALESCE(sent_at, CASE WHEN $4::boolean THEN $5::timestamptz END),
-           attempt_count = $6, updated_at = $5
-       WHERE id = $1 AND tenant_id = $2`,
-      [intent.id, tenantId, newlyCompleted, newlySent > 0, opts.now, attemptCount]
+    const counted = await client.query(
+      `UPDATE notification_intents SET attempt_count = $3, updated_at = $4
+       WHERE id = $1 AND tenant_id = $2 AND locked_until = $5`,
+      [intent.id, tenantId, attemptCount, opts.now, lease.until]
     );
+    if (!counted.rowCount) return leaseLost();
 
     if (retryable === 0) {
       const status = everSent ? 'sent' : 'failed';
-      await finish(client, intent, status, everSent ? (lastError ? `partial: ${lastError}` : null) : lastError, opts.now);
+      await finish(client, intent, lease.until, status, everSent ? (lastError ? `partial: ${lastError}` : null) : lastError, opts.now);
       return status;
     }
     if (attemptCount >= opts.maxAttempts) {
       const status = everSent ? 'sent' : 'failed';
-      await finish(client, intent, status, `retries exhausted after ${attemptCount} attempts: ${lastError ?? 'unknown'}`, opts.now);
+      await finish(client, intent, lease.until, status, `retries exhausted after ${attemptCount} attempts: ${lastError ?? 'unknown'}`, opts.now);
       return status;
     }
     const next = new Date(opts.now.getTime() + backoffMs(attemptCount, opts.baseBackoffMs, opts.maxBackoffMs));
     await client.query(
       `UPDATE notification_intents SET next_attempt_at = $3, locked_until = NULL, last_error = $4, updated_at = $5
-       WHERE id = $1 AND tenant_id = $2`,
-      [intent.id, tenantId, next, lastError, opts.now]
+       WHERE id = $1 AND tenant_id = $2 AND locked_until = $6`,
+      [intent.id, tenantId, next, lastError, opts.now, lease.until]
     );
     return 'retrying';
   } catch (error) {
@@ -335,14 +381,17 @@ async function deliverIntent(
 async function finish(
   client: pg.PoolClient,
   intent: { id: string; tenantId: string },
+  lease: Date,
   status: 'sent' | 'failed' | 'suppressed',
   lastError: string | null,
   now: Date
 ): Promise<void> {
+  // Only while the lease is still ours: another dispatcher that took the
+  // intent over records its own outcome.
   await client.query(
     `UPDATE notification_intents SET status = $3, locked_until = NULL, last_error = $4, updated_at = $5
-     WHERE id = $1 AND tenant_id = $2`,
-    [intent.id, intent.tenantId, status, lastError, now]
+     WHERE id = $1 AND tenant_id = $2 AND locked_until = $6`,
+    [intent.id, intent.tenantId, status, lastError, now, lease]
   );
 }
 
