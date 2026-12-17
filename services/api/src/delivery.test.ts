@@ -245,6 +245,75 @@ test('recipients come only from the intent tenant', async () => {
   assert.equal(push.sent.length, 0, "tenant B's push subscription must not receive tenant A's alert");
 });
 
+test('host offline alerts are off unless configured, and the setting is checked', async () => {
+  const { hostOfflineAlertSecondsFromEnv } = await import('./offline.js');
+  assert.equal(hostOfflineAlertSecondsFromEnv({}), null);
+  assert.equal(hostOfflineAlertSecondsFromEnv({ HOST_OFFLINE_ALERT_AFTER_SECONDS: ' ' }), null);
+  assert.equal(hostOfflineAlertSecondsFromEnv({ HOST_OFFLINE_ALERT_AFTER_SECONDS: '600' }), 600);
+  for (const bad of ['30', '1.5', 'ten', '999999999']) {
+    assert.throws(() => hostOfflineAlertSecondsFromEnv({ HOST_OFFLINE_ALERT_AFTER_SECONDS: bad }), /HOST_OFFLINE_ALERT_AFTER_SECONDS/);
+  }
+});
+
+test('a silent host gets one offline incident, is notified, recovers, and stays quiet once resolved by hand', async () => {
+  const { checkOfflineHosts } = await import('./offline.js');
+  const t = await makeTenant(pool);
+  const silent = await makeHost(pool, t.tenantId, 'silent');
+  const fresh = await makeHost(pool, t.tenantId, 'fresh');
+  await pool.query(`UPDATE hosts SET last_seen_at = now() - interval '20 minutes' WHERE id = $1`, [silent]);
+  const offlineIncidents = async () =>
+    (
+      await pool.query(
+        `SELECT id, host_id AS "hostId", status, severity, current_value AS "silentSeconds"
+         FROM incidents WHERE rule_key = 'host_offline' ORDER BY opened_at`
+      )
+    ).rows;
+
+  const first = await checkOfflineHosts(pool, 600);
+  assert.equal(first.incidentsOpened, 1);
+  const [incident] = await offlineIncidents();
+  assert.equal(incident.hostId, silent);
+  assert.equal(incident.severity, 'critical');
+  assert.ok(incident.silentSeconds >= 1199);
+  assert.notEqual(incident.hostId, fresh);
+  const intents = await pool.query('SELECT channel FROM notification_intents WHERE incident_id = $1 ORDER BY channel', [incident.id]);
+  assert.deepEqual(intents.rows.map((r) => r.channel), ['email', 'webpush']);
+
+  // The email says what happened, though the incident has no metric.
+  const email = fakeTransport('email');
+  await dispatchDue(pool, [email.transport]);
+  assert.ok(email.sent.length > 0);
+  assert.match(email.sent[0].message.subject, /CRITICAL: stopped reporting on silent/);
+  assert.match(email.sent[0].message.text, /Silent for: \d+ seconds/);
+
+  // A second pass opens nothing new.
+  assert.equal((await checkOfflineHosts(pool, 600)).incidentsOpened, 0);
+
+  // The host reports again: the incident resolves.
+  await pool.query('UPDATE hosts SET last_seen_at = now() WHERE id = $1', [silent]);
+  assert.equal((await checkOfflineHosts(pool, 600)).incidentsRecovered, 1);
+  assert.equal((await offlineIncidents())[0].status, 'resolved');
+
+  // It goes silent again: a new incident. Someone resolves it by hand
+  // (a retired host), and no new one opens until the host reports again.
+  await pool.query(`UPDATE hosts SET last_seen_at = now() - interval '20 minutes' WHERE id = $1`, [silent]);
+  assert.equal((await checkOfflineHosts(pool, 600)).incidentsOpened, 1);
+  await pool.query(`UPDATE incidents SET status = 'resolved', resolved_at = now() WHERE rule_key = 'host_offline' AND status = 'open'`);
+  assert.equal((await checkOfflineHosts(pool, 600)).incidentsOpened, 0);
+  await pool.query(`UPDATE hosts SET last_seen_at = now() - interval '11 minutes' WHERE id = $1`, [silent]);
+  assert.equal((await checkOfflineHosts(pool, 600)).incidentsOpened, 0, 'still no report since the manual resolve');
+});
+
+test('a deleted tenant is not checked for offline hosts', async () => {
+  const { checkOfflineHosts } = await import('./offline.js');
+  const t = await makeTenant(pool);
+  const host = await makeHost(pool, t.tenantId);
+  await pool.query(`UPDATE hosts SET last_seen_at = now() - interval '1 hour' WHERE id = $1`, [host]);
+  await pool.query('UPDATE tenants SET deleted_at = now() WHERE id = $1', [t.tenantId]);
+  const result = await checkOfflineHosts(pool, 600);
+  assert.equal(result.incidentsOpened, 0);
+});
+
 test('error classification and backoff', () => {
   assert.equal(classifySmtpError({ responseCode: 550, message: 'no such user' }).retryable, false);
   assert.equal(classifySmtpError({ responseCode: 451, message: 'try later' }).retryable, true);

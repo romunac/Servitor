@@ -63,6 +63,10 @@ Migrations are additive and idempotent (`IF NOT EXISTS`, `ON CONFLICT`). The one
 
 It contains no tenant ids.
 
+### Host offline alerts
+
+Alert policies are checked when telemetry arrives, so a host that stops sending telemetry never breaches one; it only shows as offline on the fleet screen. Set `HOST_OFFLINE_ALERT_AFTER_SECONDS` (for example `600`; allowed 120 to 604800) to have the API check every minute and open a critical incident, with the usual email and push notifications, for every host that has sent nothing for that long. The incident has rule `host_offline` and no policy or metric; its value is how many seconds the host had been silent. It resolves by itself when the host reports again. To retire a host, resolve its offline incident by hand: no new one opens until that host reports again. Empty or unset (the default) turns the check off. An invalid value stops the API at startup.
+
 Every response carries an `X-Request-Id` header. The API keeps a client's own `X-Request-Id` when it is 1 to 64 letters, digits, `.`, `_` or `-`, and otherwise makes a new one. The id is in the `request_failed` and `request_rejected` log lines, so a failed request a client reports can be found in the logs. Use `deploy/monitoring/prometheus.yml` (scrape config plus an external HTTPS probe through a blackbox exporter) and `deploy/monitoring/servitor-alerts.yml`. `deploy/monitoring/servitor-alerts.test.yml` holds a unit test for each alert's firing and quiet cases; run it with `promtool test rules deploy/monitoring/servitor-alerts.test.yml` after changing a rule. The runbook for each alert is below.
 
 ### API down
