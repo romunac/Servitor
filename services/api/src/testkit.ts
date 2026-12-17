@@ -1,22 +1,32 @@
 // Shared helpers for the delivery and lifecycle integration tests. They run
 // against a real PostgreSQL database (DATABASE_URL, default servitor_test).
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { hashPassword, signJwt } from './auth.js';
 
-export const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
+/**
+ * The integration tests TRUNCATE every table. Refuse any database whose name
+ * does not end in _test, so a DATABASE_URL picked up from services/api/.env
+ * (the development database) is never wiped by `npm test`.
+ */
+export function testDatabaseUrl(url = process.env.DATABASE_URL): string {
+  const resolved = url ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
+  const name = decodeURIComponent(new URL(resolved).pathname.replace(/^\//, ''));
+  if (!name.endsWith('_test')) {
+    throw new Error(
+      `Refusing to run the integration tests against database "${name}": they delete every row. ` +
+        'Point DATABASE_URL at a database whose name ends in _test (for example servitor_test).'
+    );
+  }
+  return resolved;
+}
+
+export const DATABASE_URL = testDatabaseUrl();
 export const JWT_SECRET = 'test-jwt-secret-for-delivery-lifecycle';
 
-export const MIGRATIONS = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql'];
-
 export async function applyMigrations(pool: pg.Pool): Promise<void> {
-  for (const name of MIGRATIONS) {
-    const path = fileURLToPath(new URL(`./migrations/${name}`, import.meta.url));
-    await pool.query(await readFile(path, 'utf8'));
-  }
+  const { applyMigrations: applySchema } = await import('./schema.js');
+  await applySchema(pool);
 }
 
 export async function resetDb(pool: pg.Pool): Promise<void> {

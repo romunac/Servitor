@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,8 +13,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/servitor/agent/internal/collect"
@@ -89,9 +93,22 @@ func main() {
 	if err != nil {
 		log.Fatalf("credential: %v", err)
 	}
+	// SIGTERM (systemctl stop, an upgrade or rollback) and SIGINT end the loop
+	// between ticks, so a batch being sent or spooled is finished rather than
+	// cut off mid-write.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	ticker := time.NewTicker(*interval)
+	defer ticker.Stop()
 	var sequence uint64
 	link := &deliveryState{}
-	for range time.Tick(*interval) {
+	for {
+		select {
+		case <-ctx.Done():
+			log.Print("stopping")
+			return
+		case <-ticker.C:
+		}
 		sequence++
 		metrics := collect.Read()
 		if len(metrics) == 0 {
@@ -103,9 +120,11 @@ func main() {
 			log.Printf("batch id: %v", err)
 			continue
 		}
+		// One timestamp for the whole batch: its samples are one reading.
+		observedAt := time.Now().UTC()
 		body := batch{HostID: *hostID, AgentVersion: version, Sequence: sequence, BatchID: id, Metrics: make([]sample, 0, len(metrics))}
 		for _, m := range metrics {
-			body.Metrics = append(body.Metrics, sample{Name: m.Name, Value: m.Value, Unit: m.Unit, Source: m.Source, ObservedAt: time.Now().UTC()})
+			body.Metrics = append(body.Metrics, sample{Name: m.Name, Value: m.Value, Unit: m.Unit, Source: m.Source, ObservedAt: observedAt})
 		}
 		payload, err := json.Marshal(body)
 		if err != nil {
@@ -130,9 +149,20 @@ type deliveryState struct {
 // a reason that may pass (network error, 5xx, 429, revoked or mismatched
 // credential) is spooled for a later attempt; a batch the server rejected as
 // invalid is dropped, because resending it can never succeed.
+//
+// While older batches are still waiting in the spool because the API is
+// unreachable, payload is appended behind them without being sent: that
+// keeps batches in order, and spends one request timeout per tick instead of
+// two, so a slow outage does not stretch the sample interval.
 func (d *deliveryState) deliver(api, credential, spoolPath string, payload []byte, client *http.Client) {
 	flushErr := flush(api, credential, spoolPath, client)
-	sendErr := send(api, credential, payload, client)
+	var sendErr error
+	var blocked *spoolBlockedError
+	if errors.As(flushErr, &blocked) {
+		sendErr = blocked
+	} else {
+		sendErr = send(api, credential, payload, client)
+	}
 	var rejected *rejectedError
 	switch {
 	case sendErr == nil:
@@ -204,13 +234,25 @@ func readSecret(path, envName string) (string, error) {
 func resolveCredential(api, enrollToken, credentialFile, token, hostID string, client *http.Client) (string, error) {
 	if enrollToken != "" {
 		credential, err := enroll(api, enrollToken, hostID, client)
-		if err != nil {
+		if err == nil {
+			if err := saveCredential(credentialFile, credential); err != nil {
+				return "", err
+			}
+			return credential, nil
+		}
+		// A restart with the same one-time token still in the environment
+		// must not stop an agent that already enrolled: keep the credential
+		// it stored then. Any other failure is reported as it is.
+		var spent *enrollmentError
+		if !errors.As(err, &spent) || !spent.tokenSpent() {
 			return "", err
 		}
-		if err := saveCredential(credentialFile, credential); err != nil {
+		stored, loadErr := loadCredential(credentialFile)
+		if loadErr != nil || stored == "" {
 			return "", err
 		}
-		return credential, nil
+		log.Printf("%v; using the credential already stored in %s (remove the enrollment token from the environment)", err, credentialFile)
+		return stored, nil
 	}
 	stored, err := loadCredential(credentialFile)
 	if err == nil && stored != "" {
@@ -225,10 +267,52 @@ func resolveCredential(api, enrollToken, credentialFile, token, hostID string, c
 	return "", fmt.Errorf("provide an enrollment token ($%s or --enroll-token-file), a credential file at %s, or a development token ($%s or --token-file)", envEnrollToken, credentialFile, envAgentToken)
 }
 
+// enrollmentError is a refused enrollment. code is the API's error code
+// (such as enrollment_expired) when the response carried one.
+type enrollmentError struct {
+	status string
+	code   string
+}
+
+func (e *enrollmentError) Error() string {
+	if e.code == "" {
+		return "enrollment failed: " + e.status
+	}
+	return fmt.Sprintf("enrollment failed: %s (%s)", e.status, e.code)
+}
+
+// tokenSpent reports whether the token was valid once but can no longer be
+// used, which is what a restart with an old token looks like.
+func (e *enrollmentError) tokenSpent() bool {
+	return e.code == "enrollment_already_used" || e.code == "enrollment_expired"
+}
+
+// errorCodePattern limits what is copied from a response into a log line to
+// the API's own short snake_case codes.
+var errorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+// errorCode returns the "error" field of an API error body, or "" when the
+// body has none or it does not look like an API error code.
+func errorCode(body []byte) string {
+	var parsed struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &parsed) != nil || !errorCodePattern.MatchString(parsed.Error) {
+		return ""
+	}
+	return parsed.Error
+}
+
 // enroll exchanges a single-use enrollment token for a per-agent
 // credential, which the server returns once only.
 func enroll(api, enrollToken, hostID string, client *http.Client) (string, error) {
-	payload, err := json.Marshal(map[string]string{"enrollmentToken": enrollToken, "hostId": hostID})
+	request := map[string]string{"enrollmentToken": enrollToken, "hostId": hostID, "agentVersion": version}
+	// The hostname names the host in the dashboard and in alerts until an
+	// admin renames it. Enrollment does not depend on it.
+	if name, err := os.Hostname(); err == nil && name != "" {
+		request["hostname"] = name
+	}
+	payload, err := json.Marshal(request)
 	if err != nil {
 		return "", err
 	}
@@ -242,12 +326,12 @@ func enroll(api, enrollToken, hostID string, client *http.Client) (string, error
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseDrain))
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("enrollment failed: %s", resp.Status)
+		return "", &enrollmentError{status: resp.Status, code: errorCode(body)}
 	}
 	var result struct {
 		Credential string `json:"credential"`
@@ -338,6 +422,16 @@ func loadCredential(path string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
+// spoolBlockedError reports that flush stopped at a spooled batch the API
+// did not accept for a reason that may pass (network error, 5xx, 429, 401),
+// so the spool still holds batches waiting to be delivered.
+type spoolBlockedError struct {
+	err error
+}
+
+func (e *spoolBlockedError) Error() string { return e.err.Error() }
+func (e *spoolBlockedError) Unwrap() error { return e.err }
+
 // rejectedError reports a batch the server refused as malformed or too
 // large. Sending the same bytes again cannot succeed.
 type rejectedError struct {
@@ -396,12 +490,21 @@ func appendBounded(path string, data []byte, limit int64) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, err = fmt.Fprintf(f, "%s\n", data)
+	// A crash mid-write can leave the last line without its newline; start
+	// a new line so this batch is not glued onto the cut-short one.
+	prefix := ""
+	if info != nil && info.Size() > 0 {
+		last := make([]byte, 1)
+		if _, err := f.ReadAt(last, info.Size()-1); err == nil && last[0] != '\n' {
+			prefix = "\n"
+		}
+	}
+	_, err = fmt.Fprintf(f, "%s%s\n", prefix, data)
 	return err
 }
 
@@ -434,11 +537,16 @@ func flush(api, token, path string, client *http.Client) error {
 			if dropped > 0 {
 				log.Printf("dropped %d spooled batches the server rejected as invalid", dropped)
 			}
-			remainder := bytes.Join(lines[i:], []byte("\n"))
-			if werr := writePrivateFile(path, append(remainder, '\n')); werr != nil {
-				return werr
+			// Rewrite the spool only when something left it: during an
+			// outage the first batch fails on every tick, and rewriting (and
+			// syncing) up to spoolLimit bytes each time would only wear the disk.
+			if i > 0 {
+				remainder := bytes.Join(lines[i:], []byte("\n"))
+				if werr := writePrivateFile(path, append(remainder, '\n')); werr != nil {
+					return werr
+				}
 			}
-			return err
+			return &spoolBlockedError{err: err}
 		}
 	}
 	if dropped > 0 {

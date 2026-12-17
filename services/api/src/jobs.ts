@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import './config.js';
-import { dispatchDue, transportsFromEnv } from './notify.js';
+import { dispatchDue, dispatchOptionsFromEnv, transportsFromEnv } from './notify.js';
+import { JOB_USAGE, parseJobArgs } from './job-args.js';
 import {
   LIFECYCLE_LOCK_KEY,
   purgeTenant,
@@ -22,26 +23,20 @@ import { flushErrors, reportError } from './observability.js';
 //   npm run jobs -- deletions [--apply]
 //   npm run jobs -- purge-tenant --tenant <uuid> [--apply]
 
-const args = process.argv.slice(2);
-const command = args[0];
-const apply = args.includes('--apply');
-const tenantIndex = args.indexOf('--tenant');
-const tenantId = tenantIndex >= 0 ? args[tenantIndex + 1] : undefined;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function usage(): never {
-  console.error('usage: jobs dispatch | retention [--tenant <uuid>] [--apply] | deletions [--apply] | purge-tenant --tenant <uuid> [--apply]');
+const parsed = parseJobArgs(process.argv.slice(2));
+if (!parsed) {
+  console.error(JOB_USAGE);
   process.exit(2);
 }
+const { command, apply, tenantId } = parsed;
 
 async function main(): Promise<unknown> {
-  if (tenantId !== undefined && !UUID.test(tenantId)) usage();
   const dryRun = !apply;
   switch (command) {
     case 'dispatch': {
       const { transports, problems } = transportsFromEnv();
       if (problems.length) return { problems };
-      return { channels: transports.map((t) => t.channel), result: await dispatchDue(pool, transports, { appBaseUrl: process.env.APP_BASE_URL || null }) };
+      return { channels: transports.map((t) => t.channel), result: await dispatchDue(pool, transports, dispatchOptionsFromEnv()) };
     }
     case 'retention': {
       const defaults = retentionDefaultsFromEnv();
@@ -54,14 +49,12 @@ async function main(): Promise<unknown> {
       return out ?? { skipped: 'another lifecycle job holds the lock' };
     }
     case 'purge-tenant': {
-      if (!tenantId) usage();
+      if (!tenantId) throw new Error('purge-tenant needs --tenant'); // parseJobArgs guarantees it
       // Direct purge bypasses the request/grace-period flow: operators only,
       // and only after the documented approval (docs/data-lifecycle.md).
       const out = await withAdvisoryLock(pool, LIFECYCLE_LOCK_KEY, () => purgeTenant(pool, tenantId, { dryRun }));
       return out ?? { skipped: 'another lifecycle job holds the lock' };
     }
-    default:
-      usage();
   }
 }
 
@@ -69,7 +62,7 @@ try {
   console.log(JSON.stringify(await main(), null, 2));
 } catch (error) {
   console.error('job_failed', error instanceof Error ? error.message : String(error));
-  reportError(error, 'jobs', { command: command ?? 'none' });
+  reportError(error, 'jobs', { command });
   await flushErrors();
   process.exitCode = 1;
 } finally {

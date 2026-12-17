@@ -28,6 +28,17 @@ export function hasRole(role: Role, required: Role): boolean {
   return ROLE_RANK[role] >= ROLE_RANK[required];
 }
 
+/**
+ * The form an email address is stored and looked up in. Mailbox names are
+ * case-insensitive in practice, and without this "Ana@x.io" and "ana@x.io"
+ * could become two accounts, or a user could be locked out by a capital
+ * letter. Accounts stored before this rule keep their original spelling and
+ * are found with lower(email).
+ */
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
 /** A single-use / long-lived bearer token. Only its SHA-256 hash is stored. */
 export function randomToken(): string {
   return randomBytes(32).toString('base64url');

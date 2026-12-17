@@ -16,6 +16,7 @@ import {
   hasRole,
   isRole,
   matchesHash,
+  normalizeEmail,
   randomToken,
   sha256Hex,
   signJwt,
@@ -27,6 +28,7 @@ import { pool as defaultPool } from './store.js';
 import { finalErrorHandler } from './errors.js';
 import { createIngestMetrics, requestIdFrom, telemetryResult } from './metrics.js';
 import { flushErrors, reportError, withMonitor } from './observability.js';
+import { onShutdownSignal, shutdown } from './shutdown.js';
 import {
   evaluateTenant,
   healthState,
@@ -37,7 +39,7 @@ import {
   STALE_AFTER_MS,
   type HealthState
 } from './evaluate.js';
-import { Dispatcher, transportsFromEnv } from './notify.js';
+import { Dispatcher, dispatchOptionsFromEnv, transportsFromEnv } from './notify.js';
 import {
   LIFECYCLE_LOCK_KEY,
   effectiveRetention,
@@ -66,8 +68,15 @@ interface AuthenticatedUser {
 
 type AuthedRequest = Request & { user?: AuthenticatedUser };
 
-const uuidSchema = z.string().uuid();
-const tenantIdSchema = z.string().uuid();
+// UUIDs are compared as strings after parsing (a credential's host against
+// a batch's, a membership's tenant against the URL's), while PostgreSQL
+// always returns them in lower case. Normalise input the same way, so an
+// id written in upper case (as macOS uuidgen prints it) is the same id.
+const uuidSchema = z
+  .string()
+  .uuid()
+  .transform((value) => value.toLowerCase());
+const tenantIdSchema = uuidSchema;
 
 function getJwtSecret(): string {
   const configured = process.env.JWT_SECRET;
@@ -107,6 +116,7 @@ const METRIC_RULES = {
   cpu_percent: { unit: 'percent', min: 0, max: 100 },
   memory_percent: { unit: 'percent', min: 0, max: 100 }
 } as const;
+const METRIC_NAMES = Object.keys(METRIC_RULES);
 const metric = z
   .object({
     name: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
@@ -149,10 +159,10 @@ function getDummyPasswordHash(): Promise<string> {
 }
 function makeBatchSchema(maxBatch: number) {
   return z.object({
-    hostId: z.string().uuid(),
+    hostId: uuidSchema,
     agentVersion: z.string().min(1).max(40),
     sequence: z.number().int().nonnegative(),
-    batchId: z.string().uuid(),
+    batchId: uuidSchema,
     metrics: z.array(metric).min(1).max(maxBatch)
   });
 }
@@ -160,7 +170,7 @@ function makeBatchSchema(maxBatch: number) {
 const registerSchema = z.object({
   email: z.string().email().max(254),
   password: z.string().min(8).max(200),
-  tenantId: z.string().uuid().optional(),
+  tenantId: uuidSchema.optional(),
   tenantName: z.string().min(1).max(200).optional(),
   role: z.enum(['tenant_admin', 'analyst', 'read_only_manager']).optional()
 });
@@ -173,10 +183,22 @@ const enrollmentCreateSchema = z.object({
   tenantId: tenantIdSchema,
   hostId: uuidSchema
 });
+// A host's display name, from the agent's hostname or set by an admin. It
+// is shown in the dashboard, CSV exports and alert emails, so control
+// characters (line breaks included) are refused.
+const hostNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .refine((v) => !/[\u0000-\u001f\u007f]/.test(v), 'host name must not contain control characters');
 const enrollSchema = z.object({
   enrollmentToken: z.string().min(1).max(512),
   hostId: uuidSchema,
-  agentVersion: z.string().min(1).max(40).optional()
+  agentVersion: z.string().min(1).max(40).optional(),
+  // Optional, and ignored when unusable: an odd hostname must not stop an
+  // agent from enrolling.
+  hostname: z.unknown().optional()
 });
 const tenantBodySchema = z.object({ tenantId: tenantIdSchema });
 const createUserSchema = z.object({
@@ -188,16 +210,24 @@ const createUserSchema = z.object({
 
 // --- Issue #8: dashboard / incident workflow ---
 
-const policySchema = z.object({
+const policyFields = {
   name: z.string().min(1).max(200),
   metric: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
   warningThreshold: z.number().finite(),
   criticalThreshold: z.number().finite(),
-  sustainedSeconds: z.number().int().min(0).max(86400).default(0),
-  hysteresis: z.number().finite().min(0).default(0),
-  enabled: z.boolean().default(true)
+  sustainedSeconds: z.number().int().min(0).max(86400),
+  hysteresis: z.number().finite().min(0),
+  enabled: z.boolean()
+};
+const policySchema = z.object({
+  ...policyFields,
+  sustainedSeconds: policyFields.sustainedSeconds.default(0),
+  hysteresis: policyFields.hysteresis.default(0),
+  enabled: policyFields.enabled.default(true)
 });
-const policyPatchSchema = policySchema.partial();
+// Built from the fields without defaults: zod fills a .default() even inside
+// .partial(), which would silently reset fields a PATCH did not name.
+const policyPatchSchema = z.object(policyFields).partial();
 const assignSchema = z.object({ userId: uuidSchema });
 const noteSchema = z.object({ body: z.string().min(1).max(4000) });
 const severitySchema = z.object({ severity: z.enum(['warning', 'critical']) });
@@ -248,10 +278,19 @@ async function fleetSnapshot(
        WHERE tenant_id = $1 AND observed_at >= $2 GROUP BY host_id, name`,
       [tenantId, windowStart]
     );
+    // One index probe per host and metric (samples_host_metric_time_idx)
+    // rather than sorting the tenant's whole sample history.
     const latest = await client.query(
-      `SELECT DISTINCT ON (host_id, name) host_id AS "hostId", name, value, observed_at AS "observedAt"
-       FROM metric_samples WHERE tenant_id = $1 ORDER BY host_id, name, observed_at DESC`,
-      [tenantId]
+      `SELECT h.id AS "hostId", m.name, s.value, s.observed_at AS "observedAt"
+       FROM hosts h
+       CROSS JOIN unnest($2::text[]) AS m(name)
+       CROSS JOIN LATERAL (
+         SELECT value, observed_at FROM metric_samples
+         WHERE tenant_id = $1 AND host_id = h.id AND name = m.name
+         ORDER BY observed_at DESC LIMIT 1
+       ) s
+       WHERE h.tenant_id = $1`,
+      [tenantId, METRIC_NAMES]
     );
     await client.query('COMMIT');
 
@@ -349,8 +388,26 @@ export function historyWindow(q: { from?: string; to?: string; bucket?: number }
   return { from, to, bucketSeconds };
 }
 
+/**
+ * Express "trust proxy" setting from TRUST_PROXY: the number of reverse
+ * proxies in front of the API (1 behind the production Caddy edge). Unset or
+ * 0 trusts none, so a client cannot spoof its address with X-Forwarded-For
+ * when the API is reached directly. Behind a proxy it must be set, or every
+ * client shares the proxy's address and its rate-limit budget.
+ */
+export function trustProxyFromEnv(value: string | undefined): number {
+  if (value === undefined || value.trim() === '') return 0;
+  const hops = Number(value);
+  if (!Number.isInteger(hops) || hops < 0 || hops > 10) {
+    throw new Error(`TRUST_PROXY must be a whole number of proxy hops from 0 to 10, got "${value}"`);
+  }
+  return hops;
+}
+
 export interface CreateAppOptions {
   jwtSecret?: string;
+  /** Reverse proxy hops to trust for the client address; see trustProxyFromEnv. */
+  trustProxy?: number;
   /** Notification dispatcher; kicked after telemetry evaluation. */
   dispatcher?: { kick(): void; readonly enabled: boolean; readonly channels: string[] };
   retentionDefaults?: RetentionDefaults;
@@ -365,6 +422,21 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const jwtSecret = options.jwtSecret ?? getJwtSecret();
   const app = express();
   const redis = createClient({ url: process.env.REDIS_URL });
+  // The client reconnects by itself, emitting 'error' on every failed
+  // attempt. Without a listener the first one would crash the process; log
+  // and report once per outage, and note when the connection is back.
+  let redisFailing = false;
+  redis.on('error', (error: Error) => {
+    if (redisFailing) return;
+    redisFailing = true;
+    console.error('redis_connection_error', error.message);
+    reportError(error, 'redis');
+  });
+  redis.on('ready', () => {
+    if (!redisFailing) return;
+    redisFailing = false;
+    console.log('redis_connection_recovered');
+  });
   const batchSchema = makeBatchSchema(Number(process.env.MAX_BATCH_SIZE ?? 250));
   const dispatcher = options.dispatcher;
   const retentionDefaults = options.retentionDefaults ?? retentionDefaultsFromEnv();
@@ -373,6 +445,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const vapidPublicKey = options.vapidPublicKey ?? process.env.VAPID_PUBLIC_KEY;
 
   app.disable('x-powered-by');
+  app.set('trust proxy', options.trustProxy ?? trustProxyFromEnv(process.env.TRUST_PROXY));
   // Every response carries a request id, also echoed in error logs, so a
   // client report or a proxy log line can be matched to the API's own log.
   app.use((req, res, next) => {
@@ -383,14 +456,23 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   });
   app.use(express.json({ limit: '256kb', strict: true }));
   app.set('redis', redis);
+  // Called once on shutdown: ends live streams with an "end" event, starts
+  // no new alert evaluations, and waits for the ones running.
+  app.set('drain', async (): Promise<void> => {
+    evaluationsStopped = true;
+    for (const end of [...streamEnders]) end('server_shutdown');
+    await Promise.allSettled([...evaluationsInFlight]);
+  });
   const ingestMetrics = createIngestMetrics();
 
   const devWarning = devSharedTokenWarning();
   if (devWarning) console.warn(devWarning);
 
-  // Open fleet streams, per user and in total (see MAX_STREAMS_PER_USER).
+  // Open fleet streams, per user and in total (see MAX_STREAMS_PER_USER),
+  // and a way to end each one cleanly when the server stops.
   const streamsByUser = new Map<string, number>();
   let streamsTotal = 0;
+  const streamEnders = new Set<(reason: string) => void>();
   const maxStreamsTotal = Number(process.env.MAX_FLEET_STREAMS ?? 500);
 
   // Alert evaluation after ingest is coalesced: at most one run per tenant
@@ -400,13 +482,16 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const maxConcurrentEvaluations = Math.max(1, Number(process.env.MAX_CONCURRENT_EVALUATIONS ?? 2));
   const evaluationQueued = new Set<string>();
   const evaluationRunning = new Set<string>();
+  const evaluationsInFlight = new Set<Promise<void>>();
+  let evaluationsStopped = false;
   function drainEvaluations(): void {
+    if (evaluationsStopped) return;
     for (const tenantId of evaluationQueued) {
       if (evaluationRunning.size >= maxConcurrentEvaluations) return;
       if (evaluationRunning.has(tenantId)) continue;
       evaluationQueued.delete(tenantId);
       evaluationRunning.add(tenantId);
-      evaluateTenant(db, tenantId)
+      const run: Promise<void> = evaluateTenant(db, tenantId)
         .then((result) => {
           // Deliver new or escalated incidents now rather than on the next tick.
           if (result.incidentsOpened + result.incidentsEscalated > 0) dispatcher?.kick();
@@ -417,8 +502,10 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         })
         .finally(() => {
           evaluationRunning.delete(tenantId);
+          evaluationsInFlight.delete(run);
           drainEvaluations();
         });
+      evaluationsInFlight.add(run);
     }
   }
   function scheduleEvaluation(tenantId: string): void {
@@ -597,7 +684,8 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
         return;
       }
-      const { email, password, tenantId, tenantName, role } = parsed.data;
+      const { password, tenantId, tenantName, role } = parsed.data;
+      const email = normalizeEmail(parsed.data.email);
       const passwordHash = await hashPasswordAsync(password);
       const client = await db.connect();
       try {
@@ -640,7 +728,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         const admin = await requireTenant(req as AuthedRequest, res, tenantId, 'tenant_admin');
         if (!admin) return;
         await client.query('BEGIN');
-        let user = await client.query('SELECT id, email FROM users WHERE email = $1', [email]);
+        let user = await client.query('SELECT id, email FROM users WHERE lower(email) = $1 LIMIT 1', [email]);
         if (user.rowCount === 0) {
           user = await client.query(
             'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
@@ -694,13 +782,19 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
         return;
       }
-      const { email, password } = parsed.data;
+      const { password } = parsed.data;
       // Verify the password before taking a pool connection, and off the
       // event loop (async scrypt): slow hashing must neither block other
       // requests nor pin database connections. When the user does not
       // exist, verify against a dummy hash computed once, so the timing
       // does not reveal whether the email is registered.
-      const found = await db.query('SELECT id, email, password_hash FROM users WHERE email = $1', [email]);
+      // Older accounts may be stored with capitals; if two differ only in
+      // case, the one spelled exactly as typed wins, then the oldest.
+      const found = await db.query(
+        `SELECT id, email, password_hash FROM users WHERE lower(email) = $1
+         ORDER BY (email = $2) DESC, created_at LIMIT 1`,
+        [normalizeEmail(parsed.data.email), parsed.data.email]
+      );
       const storedHash = found.rowCount ? (found.rows[0].password_hash as string) : await getDummyPasswordHash();
       const passwordOk = await verifyPasswordAsync(password, storedHash);
       if (!found.rowCount || !passwordOk) {
@@ -708,6 +802,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         return;
       }
       const userId = found.rows[0].id as string;
+      const email = found.rows[0].email as string;
       const client = await db.connect();
       try {
         await client.query('BEGIN');
@@ -828,14 +923,15 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
         return;
       }
-      const { tenantId, email, password, role } = parsed.data;
+      const { tenantId, password, role } = parsed.data;
+      const email = normalizeEmail(parsed.data.email);
       const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
       if (!admin) return;
       const passwordHash = await hashPasswordAsync(password);
       const client = await db.connect();
       try {
         await client.query('BEGIN');
-        let user = await client.query('SELECT id, email FROM users WHERE email = $1', [email]);
+        let user = await client.query('SELECT id, email FROM users WHERE lower(email) = $1 LIMIT 1', [email]);
         if (user.rowCount === 0) {
           user = await client.query(
             'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
@@ -945,6 +1041,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         return;
       }
       const { enrollmentToken, hostId, agentVersion } = parsed.data;
+      const reportedName = hostNameSchema.safeParse(parsed.data.hostname);
       const client = await db.connect();
       try {
         await client.query('BEGIN');
@@ -972,6 +1069,9 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         // Tokens are always bound to one host: a token without a host (or for
         // another host) cannot be used to pick an arbitrary host id.
         if (!enrollment.hostId || enrollment.hostId !== hostId) {
+          // Roll back first: an audit row written inside the transaction
+          // would be rolled back with it and the attempt would leave no trace.
+          await client.query('ROLLBACK');
           await audit(client, {
             tenantId: enrollment.tenantId as string,
             action: 'enrollment_host_mismatch',
@@ -979,7 +1079,6 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
             subjectId: enrollment.id as string,
             details: { hostId }
           });
-          await client.query('ROLLBACK');
           res.status(403).json({ error: 'enrollment_host_mismatch' });
           return;
         }
@@ -1011,13 +1110,16 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           return;
         }
         await setTenant(client, tenantId);
+        // The agent's hostname names a host that has no name yet; a name
+        // an admin chose is never replaced.
         const host = await client.query(
-          `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at)
-           VALUES ($1, $2, $3, now())
-           ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now()
+          `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at, name)
+           VALUES ($1, $2, $3, now(), $4)
+           ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now(),
+             name = COALESCE(hosts.name, EXCLUDED.name)
            WHERE hosts.tenant_id = EXCLUDED.tenant_id
            RETURNING id`,
-          [hostId, tenantId, agentVersion ?? 'unknown']
+          [hostId, tenantId, agentVersion ?? 'unknown', reportedName.success ? reportedName.data : null]
         );
         if (host.rowCount !== 1) {
           await client.query('ROLLBACK');
@@ -1281,6 +1383,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       const cleanup = (): void => {
         if (closed) return;
         closed = true;
+        streamEnders.delete(end);
         if (timer) clearInterval(timer);
         if (expiry) clearTimeout(expiry);
         const remaining = (streamsByUser.get(user.id) ?? 1) - 1;
@@ -1308,6 +1411,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive'
       });
+      if (!closed) streamEnders.add(end);
       const push = async (): Promise<void> => {
         if (closed || inFlight) return; // never overlap slow snapshots
         inFlight = true;
@@ -1386,6 +1490,53 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         );
         await client.query('COMMIT');
         res.json({ host, history: history.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  // Rename a host. Admins only: the name appears in every alert.
+  app.patch(
+    '/v1/tenants/:tenantId/hosts/:hostId',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const hostId = uuidSchema.safeParse(req.params.hostId);
+      const body = z.object({ name: hostNameSchema }).strict().safeParse(req.body);
+      if (!hostId.success || !body.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!user) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const before = await client.query('SELECT name FROM hosts WHERE id = $1 AND tenant_id = $2 FOR UPDATE', [
+          hostId.data,
+          tenantId
+        ]);
+        if (!before.rowCount) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'host_not_found' });
+          return;
+        }
+        await client.query('UPDATE hosts SET name = $3 WHERE id = $1 AND tenant_id = $2', [hostId.data, tenantId, body.data.name]);
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'host_renamed',
+          subjectType: 'host',
+          subjectId: hostId.data,
+          details: { from: before.rows[0].name ?? null, to: body.data.name }
+        });
+        await client.query('COMMIT');
+        res.json({ id: hostId.data, name: body.data.name });
       } catch (error) {
         await client.query('ROLLBACK').catch(() => undefined);
         throw error;
@@ -1614,16 +1765,56 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
             admin.id
           ]
         );
+        // The evaluator only loads enabled policies, and an incident's rule
+        // key includes the metric, so after either change nothing would ever
+        // recover this policy's open incidents. Close them here instead.
+        const closeReason =
+          current.rows[0].enabled && !merged.enabled
+            ? 'policy_disabled'
+            : current.rows[0].metric !== merged.metric
+              ? 'policy_metric_changed'
+              : null;
+        let incidentsClosed = 0;
+        if (closeReason) {
+          const closed = await client.query(
+            `WITH open AS (
+               SELECT id, status FROM incidents
+               WHERE tenant_id = $1 AND policy_id = $2 AND status IN ('open', 'in_progress')
+               FOR UPDATE
+             )
+             UPDATE incidents i SET status = 'resolved', resolved_at = now()
+             FROM open WHERE i.id = open.id
+             RETURNING i.id, open.status AS "previousStatus"`,
+            [tenantId, policyId.data]
+          );
+          for (const row of closed.rows as { id: string; previousStatus: string }[]) {
+            await client.query(
+              `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type, from_value, to_value)
+               VALUES ($1, $2, $3, 'resolved', $4, 'resolved')`,
+              [row.id, tenantId, admin.id, row.previousStatus]
+            );
+            await audit(client, {
+              tenantId,
+              actorId: admin.id,
+              action: 'incident_resolved',
+              subjectType: 'incident',
+              subjectId: row.id,
+              details: { reason: closeReason, policyId: policyId.data }
+            });
+          }
+          incidentsClosed = closed.rowCount ?? 0;
+        }
         await audit(client, {
           tenantId,
           actorId: admin.id,
           action: 'policy_updated',
           subjectType: 'policy',
           subjectId: policyId.data,
-          details: { version: newVersion }
+          details: { version: newVersion, ...(closeReason ? { incidentsClosed } : {}) }
         });
         await client.query('COMMIT');
         res.json({
+          incidentsClosed,
           policy: {
             id: policyId.data,
             tenantId,
@@ -1774,8 +1965,11 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     incidentId: string,
     res: Response
   ): Promise<{ id: string; status: string; severity: string } | null> {
+    // Locked for the rest of the action: the alert evaluator locks open
+    // incidents the same way, so a resolve cannot interleave with an
+    // evaluation that is about to escalate or recover the same incident.
     const found = await client.query(
-      `SELECT id, status, severity FROM incidents WHERE id = $1 AND tenant_id = $2`,
+      `SELECT id, status, severity FROM incidents WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
       [incidentId, tenantId]
     );
     if (found.rowCount === 0) {
@@ -1904,7 +2098,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         res.status(400).json({ error: 'invalid_payload' });
         return;
       }
-      let done = false;
+      let created: Record<string, unknown> | null = null;
       await incidentAction(req, res, async (client, incident) => {
         if (incident.status === 'resolved') {
           res.status(400).json({ error: 'invalid_state' });
@@ -1929,10 +2123,10 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           subjectId: incident.id,
           details: { noteId: note.rows[0].id }
         });
-        done = true;
-        res.status(201).json({ note: note.rows[0] });
+        created = note.rows[0] as Record<string, unknown>;
       });
-      void done;
+      // Answer only after the transaction committed, like the other actions.
+      if (created) res.status(201).json({ note: created });
     })
   );
 
@@ -2318,14 +2512,25 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       try {
         await client.query('BEGIN');
         await setTenant(client, tenantId);
+        // Only before the grace period ends: once a request is due the
+        // deletion job may already be purging, and a cancel it cannot see
+        // would be answered 200 while the data is deleted anyway.
         const cancelled = await client.query(
-          `UPDATE tenant_deletion_requests SET status = 'cancelled' WHERE tenant_id = $1 AND status = 'pending' RETURNING id`,
+          `UPDATE tenant_deletion_requests SET status = 'cancelled'
+           WHERE tenant_id = $1 AND status = 'pending' AND execute_after > now() RETURNING id`,
           [tenantId]
         );
         if (cancelled.rowCount) {
           await audit(client, { tenantId, actorId: admin.id, action: 'tenant_deletion_cancelled', subjectType: 'tenant', subjectId: tenantId });
         }
+        const due = cancelled.rowCount
+          ? null
+          : await client.query(`SELECT 1 FROM tenant_deletion_requests WHERE tenant_id = $1 AND status = 'pending'`, [tenantId]);
         await client.query('COMMIT');
+        if (due?.rowCount) {
+          res.status(409).json({ error: 'deletion_in_progress' });
+          return;
+        }
         if (!cancelled.rowCount) {
           res.status(404).json({ error: 'not_found' });
           return;
@@ -2465,9 +2670,30 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     next();
   }
 
+  // Per-agent limit on telemetry batches, so one misbehaving or stolen
+  // credential cannot flood the database. Keyed by the credential's hash
+  // (agents often share one address behind NAT). A normal agent sends 12 a
+  // minute; one draining its spool after an outage gets 429, keeps the rest
+  // spooled and sends it over the following minutes. Counted per API
+  // instance, like the other rate limits.
+  const telemetryPerMinute = Number(process.env.TELEMETRY_RATE_LIMIT_PER_MINUTE ?? 600);
+  if (!Number.isInteger(telemetryPerMinute) || telemetryPerMinute < 1) {
+    throw new Error('TELEMETRY_RATE_LIMIT_PER_MINUTE must be a whole number of at least 1');
+  }
+  const telemetryLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: telemetryPerMinute,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req) => !parseBearer(req),
+    keyGenerator: (req) => `telemetry:${sha256Hex(parseBearer(req) ?? '')}`,
+    message: { error: 'too_many_requests' }
+  });
+
   app.post(
     '/v1/telemetry',
     trackTelemetry,
+    telemetryLimiter,
     asyncHandler(async (req, res) => {
       // A request without a bearer is refused before its body is validated
       // or a database connection is taken.
@@ -2594,11 +2820,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
 export async function start(): Promise<void> {
   const { transports, problems } = transportsFromEnv();
   for (const problem of problems) console.warn('notification_config', problem);
-  const dispatcher = new Dispatcher(defaultPool, transports, {
-    appBaseUrl: process.env.APP_BASE_URL || null,
-    maxAttempts: Number(process.env.NOTIFY_MAX_ATTEMPTS) || undefined,
-    baseBackoffMs: Number(process.env.NOTIFY_BASE_BACKOFF_MS) || undefined
-  });
+  const dispatcher = new Dispatcher(defaultPool, transports, dispatchOptionsFromEnv());
   console.log('notification_channels', JSON.stringify(dispatcher.channels));
   const app = createApp(defaultPool, { dispatcher });
   const redis = app.get('redis') as ReturnType<typeof createClient>;
@@ -2607,7 +2829,18 @@ export async function start(): Promise<void> {
   scheduleOfflineHostChecks(defaultPool, () => dispatcher.kick());
   dispatcher.start(Number(process.env.NOTIFY_DISPATCH_INTERVAL_MS) || 5000);
   scheduleLifecycleJobs();
-  app.listen(port, () => console.log(`Servitor API listening on ${port}`));
+  const server = app.listen(port, () => console.log(`Servitor API listening on ${port}`));
+  onShutdownSignal(() =>
+    shutdown({
+      server,
+      drainApp: app.get('drain') as () => Promise<void>,
+      drainDispatcher: () => dispatcher.drain(),
+      closeConnections: async () => {
+        await Promise.allSettled([redis.quit(), defaultPool.end()]);
+      },
+      flush: () => flushErrors()
+    })
+  );
 }
 
 /**

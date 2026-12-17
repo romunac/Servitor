@@ -1,17 +1,16 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { testDatabaseUrl } from './testkit.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { createApp } from './server.js';
+import type { AddressInfo } from 'node:net';
+import { createApp, trustProxyFromEnv } from './server.js';
 
 // Integration tests for issue #7 against a real PostgreSQL database.
 // Requires DATABASE_URL to point at an empty test database (servitor_test).
 // The server under test runs on an ephemeral port; Redis is never connected.
 
-const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
+const DATABASE_URL = testDatabaseUrl();
 const JWT_SECRET = 'test-jwt-secret-for-issue-7';
 const AGENT_TOKEN = 'dev-shared-token-for-tests';
 const METRICS_TOKEN = 'metrics-token-for-tests';
@@ -21,10 +20,8 @@ let baseUrl = '';
 let server: ReturnType<ReturnType<typeof createApp>['listen']>;
 
 async function applyMigrations(): Promise<void> {
-  for (const name of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql']) {
-    const path = fileURLToPath(new URL(`./migrations/${name}`, import.meta.url));
-    await pool.query(await readFile(path, 'utf8'));
-  }
+  const { applyMigrations: applySchema } = await import('./schema.js');
+  await applySchema(pool);
 }
 
 async function resetDb(): Promise<void> {
@@ -126,6 +123,55 @@ test('login rejects a wrong password and accepts the right one; refresh rotates'
   assert.equal(afterLogout.status, 401);
 });
 
+test('email addresses are matched without regard to letter case', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', {
+    email: 'Admin@Example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  assert.equal(admin.status, 201);
+  assert.equal((admin.json.user as { email: string }).email, 'admin@example.com');
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+
+  const lower = await req('POST', '/v1/auth/login', { email: 'admin@example.com', password: 'password-one' });
+  assert.equal(lower.status, 200);
+  const shouted = await req('POST', '/v1/auth/login', { email: 'ADMIN@EXAMPLE.COM', password: 'password-one' });
+  assert.equal(shouted.status, 200);
+
+  // The same mailbox in other capitals is not a second account: the admin
+  // route finds the existing member (and keeps its role here).
+  const dup = await req(
+    'POST',
+    '/v1/admin/users',
+    { tenantId, email: 'ADMIN@example.COM', password: 'password-two', role: 'tenant_admin' },
+    adminToken
+  );
+  assert.equal(dup.status, 201);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM users')).rows[0].n, 1);
+  const dupRegister = await req(
+    'POST',
+    '/v1/auth/register',
+    { tenantId, email: 'aDmIn@example.com', password: 'password-two' },
+    adminToken
+  );
+  assert.equal(dupRegister.status, 409);
+
+  // An account stored with capitals before this rule can still sign in.
+  const legacyUser = await req(
+    'POST',
+    '/v1/admin/users',
+    { tenantId, email: 'legacy@example.com', password: 'password-three', role: 'analyst' },
+    adminToken
+  );
+  assert.equal(legacyUser.status, 201);
+  await pool.query(`UPDATE users SET email = 'Legacy@Example.com' WHERE email = 'legacy@example.com'`);
+  const legacy = await req('POST', '/v1/auth/login', { email: 'legacy@example.com', password: 'password-three' });
+  assert.equal(legacy.status, 200);
+  assert.equal((legacy.json.user as { email: string }).email, 'Legacy@Example.com');
+});
+
 test('GET /v1/me returns the signed-in user and only their own tenants', async () => {
   await resetDb();
   const admin = await req('POST', '/v1/auth/register', {
@@ -190,6 +236,10 @@ test('enrollment happy path, replay, expiry, wrong host, and telemetry auth', as
     hostId: randomUUID()
   });
   assert.equal(wrongHost.status, 403);
+  const mismatchAudit = await pool.query(
+    `SELECT details->>'hostId' AS "hostId" FROM audit_events WHERE action = 'enrollment_host_mismatch'`
+  );
+  assert.equal(mismatchAudit.rowCount, 1, 'the rejected attempt is kept in the audit log');
 
   const enrolled = await req('POST', '/v1/agents/enroll', { enrollmentToken, hostId });
   assert.equal(enrolled.status, 201);
@@ -228,6 +278,49 @@ test('enrollment happy path, replay, expiry, wrong host, and telemetry auth', as
   const expired = await req('POST', '/v1/agents/enroll', { enrollmentToken: expiredToken, hostId });
   assert.equal(expired.status, 401);
   assert.equal(expired.json.error, 'enrollment_expired');
+});
+
+test('a host is named by its agent at enrollment, and an admin can rename it', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', { email: 'admin@example.com', password: 'password-one', tenantName: 'Acme' });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+  const enrol = async (hostId: string, hostname: unknown) => {
+    const enrollment = await req('POST', '/v1/admin/enrollments', { tenantId, hostId }, adminToken);
+    return req('POST', '/v1/agents/enroll', { enrollmentToken: enrollment.json.enrollmentToken, hostId, hostname });
+  };
+  const hostName = async (hostId: string) => (await pool.query('SELECT name FROM hosts WHERE id = $1', [hostId])).rows[0]?.name;
+
+  const named = randomUUID();
+  assert.equal((await enrol(named, '  rack-7.example  ')).status, 201);
+  assert.equal(await hostName(named), 'rack-7.example');
+
+  // An unusable hostname never blocks enrollment; the host stays unnamed.
+  for (const bad of ['line\nbreak', 'x'.repeat(101), 42, '']) {
+    const hostId = randomUUID();
+    assert.equal((await enrol(hostId, bad)).status, 201);
+    assert.equal(await hostName(hostId), null);
+  }
+
+  // An admin renames it; re-enrolling does not undo the admin's name.
+  const renamed = await req('PATCH', `/v1/tenants/${tenantId}/hosts/${named}`, { name: 'Billing DB' }, adminToken);
+  assert.equal(renamed.status, 200);
+  assert.deepEqual(renamed.json, { id: named, name: 'Billing DB' });
+  assert.equal((await enrol(named, 'rack-7.example')).status, 201);
+  assert.equal(await hostName(named), 'Billing DB');
+  const audit = await pool.query(`SELECT details FROM audit_events WHERE action = 'host_renamed' AND subject_id = $1`, [named]);
+  assert.deepEqual(audit.rows[0].details, { from: 'rack-7.example', to: 'Billing DB' });
+
+  // Bad names, unknown hosts, other roles and other tenants are refused.
+  assert.equal((await req('PATCH', `/v1/tenants/${tenantId}/hosts/${named}`, { name: 'a\u0007b' }, adminToken)).status, 400);
+  assert.equal((await req('PATCH', `/v1/tenants/${tenantId}/hosts/${named}`, { name: 'ok', extra: 1 }, adminToken)).status, 400);
+  assert.equal((await req('PATCH', `/v1/tenants/${tenantId}/hosts/${randomUUID()}`, { name: 'ok' }, adminToken)).status, 404);
+  const analyst = await req('POST', '/v1/admin/users', { tenantId, email: 'analyst@example.com', password: 'password-two', role: 'analyst' }, adminToken);
+  assert.equal(analyst.status, 201);
+  const analystLogin = await req('POST', '/v1/auth/login', { email: 'analyst@example.com', password: 'password-two' });
+  assert.equal((await req('PATCH', `/v1/tenants/${tenantId}/hosts/${named}`, { name: 'x' }, analystLogin.json.accessToken as string)).status, 403);
+  const other = (await pool.query(`INSERT INTO tenants (name) VALUES ('Other') RETURNING id`)).rows[0].id as string;
+  assert.equal((await req('PATCH', `/v1/tenants/${other}/hosts/${named}`, { name: 'x' }, adminToken)).status, 403);
 });
 
 test('telemetry stores every sample of a batch once, and a duplicate batch adds none', async () => {
@@ -335,6 +428,14 @@ test('metrics count telemetry by result, stored samples, ingest time and host he
   assert.equal(await metricValue('servitor_hosts_by_heartbeat{heartbeat="lost"}'), 1);
 });
 
+test('the tests refuse to run against a database not named *_test', () => {
+  assert.throws(() => testDatabaseUrl('postgres://servitor:pw@localhost:5432/servitor'), /Refusing/);
+  assert.equal(
+    testDatabaseUrl('postgres://servitor:pw@localhost:5432/servitor_test'),
+    'postgres://servitor:pw@localhost:5432/servitor_test'
+  );
+});
+
 test('every response carries a request id; a safe client id is echoed, others replaced', async () => {
   const echoed = await fetch(`${baseUrl}/health`, { headers: { 'x-request-id': 'edge-42.a_b' } });
   assert.equal(echoed.headers.get('x-request-id'), 'edge-42.a_b');
@@ -345,11 +446,57 @@ test('every response carries a request id; a safe client id is echoed, others re
   assert.match(generated.headers.get('x-request-id') ?? '', /^[0-9a-f-]{36}$/);
 });
 
+test('a dropped database or Redis connection is logged, not fatal', async () => {
+  const { pool: appPool } = await import('./store.js');
+  const app = createApp(pool, { jwtSecret: 'test-secret-for-connection-errors' });
+  const redis = app.get('redis') as { emit(event: string, error: Error): boolean };
+  const logged: unknown[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args[0]);
+  try {
+    // With no 'error' listener, emit() throws and Node would exit.
+    assert.doesNotThrow(() => appPool.emit('error', new Error('terminating connection')));
+    assert.doesNotThrow(() => redis.emit('error', new Error('ECONNREFUSED')));
+    assert.doesNotThrow(() => redis.emit('error', new Error('ECONNREFUSED')));
+  } finally {
+    console.error = original;
+    await appPool.end();
+  }
+  assert.deepEqual(logged, ['postgres_idle_client_error', 'redis_connection_error'], 'one log line per outage');
+});
+
 test('telemetry without a bearer is refused before its body is validated', async () => {
   const missing = await req('POST', '/v1/telemetry', { not: 'a batch' });
   assert.equal(missing.status, 401);
   assert.equal(missing.json.error, 'unauthorized');
   assert.equal(missing.json.details, undefined);
+});
+
+test('ids written in upper case work end to end', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', {
+    email: 'admin@example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = (admin.json.tenantId as string).toUpperCase();
+  const hostId = randomUUID().toUpperCase();
+  const enrollment = await req('POST', '/v1/admin/enrollments', { tenantId, hostId }, adminToken);
+  assert.equal(enrollment.status, 201);
+  const enrolled = await req('POST', '/v1/agents/enroll', {
+    enrollmentToken: enrollment.json.enrollmentToken,
+    hostId
+  });
+  assert.equal(enrolled.status, 201, 'the agent enrols with the id as it was given');
+  const sent = await req('POST', '/v1/telemetry', telemetryBody(hostId), enrolled.json.credential as string);
+  assert.equal(sent.status, 202);
+  const hosts = await req('GET', `/v1/tenants/${tenantId}/hosts`, undefined, adminToken);
+  assert.equal(hosts.status, 200);
+  assert.deepEqual(
+    (hosts.json.hosts as { id: string }[]).map((h) => h.id),
+    [hostId.toLowerCase()]
+  );
 });
 
 test('rotation invalidates the old credential; revocation rejects telemetry immediately', async () => {
@@ -440,6 +587,35 @@ test('RBAC: analysts cannot enroll or rotate; cross-tenant reads are denied', as
   // Unauthenticated reads are rejected.
   const anon = await req('GET', `/v1/tenants/${tenantId}/hosts`);
   assert.equal(anon.status, 401);
+});
+
+test('TRUST_PROXY accepts a hop count and rejects anything else', () => {
+  assert.equal(trustProxyFromEnv(undefined), 0);
+  assert.equal(trustProxyFromEnv(''), 0);
+  assert.equal(trustProxyFromEnv('1'), 1);
+  for (const bad of ['true', '-1', '1.5', 'loopback', '11']) {
+    assert.throws(() => trustProxyFromEnv(bad), /TRUST_PROXY/);
+  }
+});
+
+test('behind a trusted proxy, login rate limits apply per client address', async () => {
+  const proxied = createApp(pool, { jwtSecret: 'test-secret-for-proxy-limits', trustProxy: 1 });
+  const server = proxied.listen(0);
+  try {
+    const { port } = server.address() as AddressInfo;
+    const login = (client: string) =>
+      fetch(`http://127.0.0.1:${port}/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': client },
+        body: '{}'
+      }).then((r) => r.status);
+    const noisy: number[] = [];
+    for (let attempt = 0; attempt < 52; attempt += 1) noisy.push(await login('203.0.113.7'));
+    assert.ok(noisy.includes(429), 'the noisy client is limited');
+    assert.equal(await login('198.51.100.4'), 400, 'another client behind the same proxy is not');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('registration requests are rate limited', async () => {

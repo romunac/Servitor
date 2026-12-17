@@ -1,10 +1,10 @@
 # Issue #7 — Identity and tenancy design
 
-Status: implemented on branch `issue-7-identity-tenancy` (2026-12-06), not merged to `main`. See "Implementation status" below. Do not treat this as production-ready — TLS and retention/backup controls remain open.
+Status: implemented and merged to `main` (PR #11). This is the design record from 2026-12-06; since then the agent's `--enroll-token` and `--token` flags were removed, because command-line secrets are visible to every local user: use `SERVITOR_ENROLL_TOKEN` or `--enroll-token-file`, and `SERVITOR_AGENT_TOKEN` or `--token-file`. See "Implementation status" below. Do not treat this as production-ready — TLS and retention/backup controls remain open.
 
 ## Implementation status (2026-12-06)
 
-Implemented on branch `issue-7-identity-tenancy`, not merged to `main`:
+Implemented on branch `issue-7-identity-tenancy`, later merged to `main` as PR #11:
 - Migration `002_identity.sql`: `enrollment_tokens`, `agent_credentials`, `users`, `tenant_memberships`, `refresh_tokens`, plus forced row-level security on `hosts`, `metric_samples`, `incidents`, `enrollment_tokens`, and `agent_credentials`, keyed to a per-request `app.tenant_id` (application checks remain the primary enforcement; RLS is defence in depth).
 - `services/api/src/auth.ts` (new) and `services/api/src/server.ts`: enrollment (`POST /v1/admin/enrollments`, `POST /v1/agents/enroll`), per-agent telemetry auth, credential rotation and revocation, user register/login/refresh/logout, tenant RBAC, and tenant-scoped host reads (`GET /v1/tenants/:tenantId/hosts`). Shared `AGENT_TOKEN` only in development with `ALLOW_DEV_SHARED_TOKEN=true`.
 - Agent: `--enroll-token` and `--credential-file` (0600); `--token` kept only as the development fallback.

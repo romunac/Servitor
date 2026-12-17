@@ -25,8 +25,6 @@
 //   DATABASE_URL=postgres://.../servitor_evidence npx tsx scripts/alert-e2e-evidence.ts
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { SMTPServer } from 'smtp-server';
 import { createApp } from '../src/server.js';
@@ -42,9 +40,8 @@ const providerUrl = process.env.EVIDENCE_SMTP_URL;
 const to = process.env.EVIDENCE_TO ?? `evidence-${randomUUID().slice(0, 8)}@example.invalid`;
 
 async function main() {
-  for (const m of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql']) {
-    await pool.query(await readFile(fileURLToPath(new URL(`../src/migrations/${m}`, import.meta.url)), 'utf8'));
-  }
+  const { applyMigrations } = await import('../src/schema.js');
+  await applyMigrations(pool);
 
   // Controlled destination (unless a provider sandbox is configured).
   let received: { at: number; to: string[]; messageId: string | null } | null = null;

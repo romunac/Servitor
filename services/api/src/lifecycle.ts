@@ -247,7 +247,12 @@ export async function runRetention(
  * Tenant-owned tables in a foreign-key-safe deletion order. Every statement
  * is filtered by the tenant id ($1). Re-running after a failure is safe.
  */
-const PURGE_STEPS: { name: string; sql: string; purge?: boolean; batched?: boolean }[] = [
+export const PURGE_STEPS: { name: string; sql: string; purge?: boolean; batched?: boolean }[] = [
+  // Agent access goes first, so agents that keep reporting stop adding
+  // samples while the purge runs; otherwise a sample that lands after the
+  // samples step blocks the batches and hosts steps on a foreign key.
+  { name: 'agent_credentials', sql: `DELETE FROM agent_credentials WHERE tenant_id = $1` },
+  { name: 'enrollment_tokens', sql: `DELETE FROM enrollment_tokens WHERE tenant_id = $1` },
   { name: 'notification_attempts', sql: `DELETE FROM notification_attempts WHERE tenant_id = $1` },
   { name: 'notification_intents', sql: `DELETE FROM notification_intents WHERE tenant_id = $1` },
   { name: 'incident_notes', sql: `DELETE FROM incident_notes WHERE tenant_id = $1` },
@@ -265,8 +270,6 @@ const PURGE_STEPS: { name: string; sql: string; purge?: boolean; batched?: boole
     sql: `DELETE FROM metric_batches WHERE batch_id IN (SELECT batch_id FROM metric_batches WHERE host_id IN (SELECT id FROM hosts WHERE tenant_id = $1) LIMIT $2)`,
     batched: true
   },
-  { name: 'agent_credentials', sql: `DELETE FROM agent_credentials WHERE tenant_id = $1` },
-  { name: 'enrollment_tokens', sql: `DELETE FROM enrollment_tokens WHERE tenant_id = $1` },
   { name: 'webpush_subscriptions', sql: `DELETE FROM webpush_subscriptions WHERE tenant_id = $1` },
   { name: 'hosts', sql: `DELETE FROM hosts WHERE tenant_id = $1` },
   { name: 'tenant_retention_policies', sql: `DELETE FROM tenant_retention_policies WHERE tenant_id = $1` },
@@ -277,6 +280,25 @@ const PURGE_STEPS: { name: string; sql: string; purge?: boolean; batched?: boole
     batched: true
   }
 ];
+
+/**
+ * Deletes the given users where they are now orphaned: no membership
+ * anywhere and no reference from any remaining row. Users still referenced
+ * elsewhere are left alone.
+ */
+async function deleteOrphanedUsers(c: pg.PoolClient, memberIds: string[]): Promise<number> {
+  const orphanFilter = `u.id = ANY($1::uuid[])
+    AND NOT EXISTS (SELECT 1 FROM tenant_memberships m WHERE m.user_id = u.id)
+    AND NOT EXISTS (SELECT 1 FROM incident_notes n WHERE n.author_id = u.id)
+    AND NOT EXISTS (SELECT 1 FROM incident_events e WHERE e.actor_id = u.id)
+    AND NOT EXISTS (SELECT 1 FROM alert_policies p WHERE p.created_by = u.id)
+    AND NOT EXISTS (SELECT 1 FROM alert_policy_versions v WHERE v.changed_by = u.id)
+    AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.acknowledged_by = u.id OR i.assigned_to = u.id)
+    AND NOT EXISTS (SELECT 1 FROM webpush_subscriptions w WHERE w.user_id = u.id)
+    AND NOT EXISTS (SELECT 1 FROM tenant_retention_policies r WHERE r.updated_by = u.id)`;
+  await c.query(`DELETE FROM refresh_tokens WHERE user_id IN (SELECT u.id FROM users u WHERE ${orphanFilter})`, [memberIds]);
+  return (await c.query(`DELETE FROM users u WHERE ${orphanFilter}`, [memberIds])).rowCount ?? 0;
+}
 
 /**
  * Purge every row the tenant owns. Users who belonged only to this tenant
@@ -296,11 +318,10 @@ export async function purgeTenant(
   const runId = await startRun(db, tenantId, 'tenant_deletion', dryRun);
   const counts: LifecycleCounts = {};
   try {
-    // Members before the membership rows go, so orphans can be found later.
-    const memberIds = await scoped(db, tenantId, async (c) =>
-      (await c.query(`SELECT user_id FROM tenant_memberships WHERE tenant_id = $1`, [tenantId])).rows.map((r) => r.user_id as string)
-    );
     if (dryRun) {
+      const memberIds = await scoped(db, tenantId, async (c) =>
+        (await c.query(`SELECT user_id FROM tenant_memberships WHERE tenant_id = $1`, [tenantId])).rows.map((r) => r.user_id as string)
+      );
       await scoped(db, tenantId, async (c) => {
         for (const step of PURGE_STEPS) {
           const table = step.name;
@@ -316,23 +337,14 @@ export async function purgeTenant(
           ? await deleteInBatches(db, tenantId, step.sql, [tenantId], batch, step.purge)
           : ((await scoped(db, tenantId, (c) => c.query(step.sql, [tenantId]), step.purge)).rowCount ?? 0);
       }
-      counts.tenant_memberships =
-        (await scoped(db, tenantId, (c) => c.query(`DELETE FROM tenant_memberships WHERE tenant_id = $1`, [tenantId]))).rowCount ?? 0;
-      // Orphaned users: no membership anywhere and no reference from any
-      // remaining row. Users still referenced elsewhere are left alone.
-      counts.users = await scoped(db, tenantId, async (c) => {
-        if (memberIds.length === 0) return 0;
-        const orphanFilter = `u.id = ANY($1::uuid[])
-          AND NOT EXISTS (SELECT 1 FROM tenant_memberships m WHERE m.user_id = u.id)
-          AND NOT EXISTS (SELECT 1 FROM incident_notes n WHERE n.author_id = u.id)
-          AND NOT EXISTS (SELECT 1 FROM incident_events e WHERE e.actor_id = u.id)
-          AND NOT EXISTS (SELECT 1 FROM alert_policies p WHERE p.created_by = u.id)
-          AND NOT EXISTS (SELECT 1 FROM alert_policy_versions v WHERE v.changed_by = u.id)
-          AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.acknowledged_by = u.id OR i.assigned_to = u.id)
-          AND NOT EXISTS (SELECT 1 FROM webpush_subscriptions w WHERE w.user_id = u.id)
-          AND NOT EXISTS (SELECT 1 FROM tenant_retention_policies r WHERE r.updated_by = u.id)`;
-        await c.query(`DELETE FROM refresh_tokens WHERE user_id IN (SELECT u.id FROM users u WHERE ${orphanFilter})`, [memberIds]);
-        return (await c.query(`DELETE FROM users u WHERE ${orphanFilter}`, [memberIds])).rowCount ?? 0;
+      // Memberships and the users they orphan go in one transaction: the
+      // memberships are how those users are found, so if the users step
+      // failed after the memberships were gone, a re-run could not find them.
+      await scoped(db, tenantId, async (c) => {
+        const removed = await c.query(`DELETE FROM tenant_memberships WHERE tenant_id = $1 RETURNING user_id`, [tenantId]);
+        counts.tenant_memberships = removed.rowCount ?? 0;
+        const memberIds = removed.rows.map((r) => r.user_id as string);
+        counts.users = memberIds.length === 0 ? 0 : await deleteOrphanedUsers(c, memberIds);
       });
       await scoped(db, tenantId, (c) =>
         c.query(`UPDATE tenants SET name = '[deleted]', deleted_at = COALESCE(deleted_at, now()) WHERE id = $1`, [tenantId])
@@ -381,6 +393,12 @@ export async function runDueTenantDeletions(
   const failures: { tenantId: string; error: string }[] = [];
   for (const request of due) {
     try {
+      // The list was read before earlier purges ran: skip a request that is
+      // no longer pending (cancelled or completed meanwhile).
+      const still = await scoped(db, request.tenantId, (c) =>
+        c.query(`SELECT 1 FROM tenant_deletion_requests WHERE id = $1 AND status = 'pending'`, [request.id])
+      );
+      if (!still.rowCount) continue;
       const result = await purgeTenant(db, request.tenantId, options);
       if (!result.dryRun) {
         await scoped(db, request.tenantId, (c) =>
