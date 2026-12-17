@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { pool } from './store.js';
 import { flushErrors, reportError } from './observability.js';
 
-const migrations = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql'];
+const migrations = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql', '005_hot_path_indexes.sql'];
 
 try {
   for (const name of migrations) {

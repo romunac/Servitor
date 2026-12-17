@@ -22,7 +22,7 @@ let baseUrl = '';
 let server: ReturnType<ReturnType<typeof createApp>['listen']>;
 
 async function applyMigrations(): Promise<void> {
-  for (const name of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql']) {
+  for (const name of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql', '005_hot_path_indexes.sql']) {
     const path = fileURLToPath(new URL(`./migrations/${name}`, import.meta.url));
     await pool.query(await readFile(path, 'utf8'));
   }

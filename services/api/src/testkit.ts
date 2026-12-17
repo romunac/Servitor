@@ -10,7 +10,7 @@ export const DATABASE_URL =
   process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
 export const JWT_SECRET = 'test-jwt-secret-for-delivery-lifecycle';
 
-export const MIGRATIONS = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql'];
+export const MIGRATIONS = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql', '005_hot_path_indexes.sql'];
 
 export async function applyMigrations(pool: pg.Pool): Promise<void> {
   for (const name of MIGRATIONS) {

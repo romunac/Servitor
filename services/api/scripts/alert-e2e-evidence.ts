@@ -42,7 +42,7 @@ const providerUrl = process.env.EVIDENCE_SMTP_URL;
 const to = process.env.EVIDENCE_TO ?? `evidence-${randomUUID().slice(0, 8)}@example.invalid`;
 
 async function main() {
-  for (const m of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql']) {
+  for (const m of ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql', '005_hot_path_indexes.sql']) {
     await pool.query(await readFile(fileURLToPath(new URL(`../src/migrations/${m}`, import.meta.url)), 'utf8'));
   }
 
