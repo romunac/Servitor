@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,8 +13,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/servitor/agent/internal/collect"
@@ -89,9 +92,22 @@ func main() {
 	if err != nil {
 		log.Fatalf("credential: %v", err)
 	}
+	// SIGTERM (systemctl stop, an upgrade or rollback) and SIGINT end the loop
+	// between ticks, so a batch being sent or spooled is finished rather than
+	// cut off mid-write.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	ticker := time.NewTicker(*interval)
+	defer ticker.Stop()
 	var sequence uint64
 	link := &deliveryState{}
-	for range time.Tick(*interval) {
+	for {
+		select {
+		case <-ctx.Done():
+			log.Print("stopping")
+			return
+		case <-ticker.C:
+		}
 		sequence++
 		metrics := collect.Read()
 		if len(metrics) == 0 {
@@ -103,9 +119,11 @@ func main() {
 			log.Printf("batch id: %v", err)
 			continue
 		}
+		// One timestamp for the whole batch: its samples are one reading.
+		observedAt := time.Now().UTC()
 		body := batch{HostID: *hostID, AgentVersion: version, Sequence: sequence, BatchID: id, Metrics: make([]sample, 0, len(metrics))}
 		for _, m := range metrics {
-			body.Metrics = append(body.Metrics, sample{Name: m.Name, Value: m.Value, Unit: m.Unit, Source: m.Source, ObservedAt: time.Now().UTC()})
+			body.Metrics = append(body.Metrics, sample{Name: m.Name, Value: m.Value, Unit: m.Unit, Source: m.Source, ObservedAt: observedAt})
 		}
 		payload, err := json.Marshal(body)
 		if err != nil {

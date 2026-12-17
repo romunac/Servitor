@@ -90,17 +90,43 @@ func parseCPULine(line string) (total, idle uint64, err error) {
 	return total, idle, nil
 }
 
+// cpuSample is the previous reading of /proc/stat. CPU use is measured
+// between consecutive calls to Read, so each sample covers the whole
+// interval since the last one: a burst between samples counts, where a
+// short window taken at sample time would miss it.
+type cpuSample struct {
+	total, idle uint64
+	ok          bool
+}
+
+var lastCPU cpuSample
+
+// firstCPUWindow is how long the very first reading waits, when there is no
+// earlier reading to measure from.
+const firstCPUWindow = 100 * time.Millisecond
+
 func cpuPercent() (float64, error) {
-	t1, i1, err := readCPUTimes()
-	if err != nil {
-		return 0, err
-	}
-	time.Sleep(100 * time.Millisecond)
 	t2, i2, err := readCPUTimes()
 	if err != nil {
+		lastCPU = cpuSample{}
 		return 0, err
 	}
-	return busyPercent(t1, i1, t2, i2)
+	prev := lastCPU
+	lastCPU = cpuSample{total: t2, idle: i2, ok: true}
+	if prev.ok {
+		if busy, err := busyPercent(prev.total, prev.idle, t2, i2); err == nil {
+			return busy, nil
+		}
+		// Counters went backwards or did not move: measure a fresh window.
+	}
+	time.Sleep(firstCPUWindow)
+	t3, i3, err := readCPUTimes()
+	if err != nil {
+		lastCPU = cpuSample{}
+		return 0, err
+	}
+	lastCPU = cpuSample{total: t3, idle: i3, ok: true}
+	return busyPercent(t2, i2, t3, i3)
 }
 
 func busyPercent(t1, i1, t2, i2 uint64) (float64, error) {
