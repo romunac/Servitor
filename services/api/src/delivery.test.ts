@@ -228,6 +228,42 @@ test('concurrent dispatchers never deliver the same recipient twice', async () =
   assert.equal(new Set(keys).size, 10);
 });
 
+test('a dispatcher whose lease ran out stops instead of sending what another dispatcher took over', async () => {
+  const t = await makeTenant(pool);
+  const hostId = await makeHost(pool, t.tenantId);
+  const { intents } = await makeIncidentWithIntents(pool, t.tenantId, hostId);
+  // Two recipients (the admin and the analyst). The slow provider takes
+  // longer than the lease for the first one.
+  const sendsTo = new Map<string, number>();
+  const counting = (delayMs: number): Transport => ({
+    channel: 'email',
+    provider: 'fake-email',
+    async send(_message, recipient) {
+      if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      sendsTo.set(recipient.key, (sendsTo.get(recipient.key) ?? 0) + 1);
+      return { providerMessageId: null };
+    }
+  });
+  const t0 = new Date();
+  const slow = dispatchDue(pool, [counting(800)], { now: t0, lockMs: 200 });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  // A second dispatcher runs after the first one's lease has expired (its
+  // clock is set well past the lease, so a slow machine cannot blur this).
+  const takeover = await dispatchDue(pool, [counting(0)], { now: new Date(t0.getTime() + 2_000), lockMs: 60_000 });
+  assert.equal(takeover.claimed, 1);
+  assert.equal(takeover.sent, 1);
+  const first = await slow;
+  assert.equal(first.sent, 0, 'the first dispatcher stops once it sees the lease is gone');
+
+  // The second recipient was sent once, by the dispatcher holding the lease.
+  // (The first recipient was sent by both: at-least-once, as documented.)
+  const counts = [...sendsTo.values()].sort();
+  assert.deepEqual(counts, [1, 2]);
+  const row = await intent(intents.email);
+  assert.equal(row.status, 'sent');
+  assert.equal(row.attemptCount, 1);
+});
+
 test('recipients come only from the intent tenant', async () => {
   const a = await makeTenant(pool, 'A');
   const b = await makeTenant(pool, 'B');
