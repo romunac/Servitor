@@ -1867,8 +1867,11 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     incidentId: string,
     res: Response
   ): Promise<{ id: string; status: string; severity: string } | null> {
+    // Locked for the rest of the action: the alert evaluator locks open
+    // incidents the same way, so a resolve cannot interleave with an
+    // evaluation that is about to escalate or recover the same incident.
     const found = await client.query(
-      `SELECT id, status, severity FROM incidents WHERE id = $1 AND tenant_id = $2`,
+      `SELECT id, status, severity FROM incidents WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
       [incidentId, tenantId]
     );
     if (found.rowCount === 0) {
@@ -1997,7 +2000,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         res.status(400).json({ error: 'invalid_payload' });
         return;
       }
-      let done = false;
+      let created: Record<string, unknown> | null = null;
       await incidentAction(req, res, async (client, incident) => {
         if (incident.status === 'resolved') {
           res.status(400).json({ error: 'invalid_state' });
@@ -2022,10 +2025,10 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           subjectId: incident.id,
           details: { noteId: note.rows[0].id }
         });
-        done = true;
-        res.status(201).json({ note: note.rows[0] });
+        created = note.rows[0] as Record<string, unknown>;
       });
-      void done;
+      // Answer only after the transaction committed, like the other actions.
+      if (created) res.status(201).json({ note: created });
     })
   );
 
