@@ -591,6 +591,43 @@ test('tenant members are listed with their roles, to members of that tenant only
   assert.equal(anonymous.status, 401);
 });
 
+test('an evaluation waits for a concurrent resolve and does not act on the resolved incident', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const hostId = await insertHost(tenantId, 60_000);
+  await makePolicy(tenantId, adminToken, { warningThreshold: 70, criticalThreshold: 80, hysteresis: 5 });
+  await insertSample(tenantId, hostId, 'temperature_c', 75, 10_000);
+  let evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsOpened, 1);
+  const [first] = await listIncidents(tenantId, adminToken);
+
+  // A resolve holds the incident while the temperature reaches critical.
+  const resolving = await pool.connect();
+  try {
+    await resolving.query('BEGIN');
+    await resolving.query('SELECT id FROM incidents WHERE id = $1 FOR UPDATE', [first.id]);
+    await resolving.query(`UPDATE incidents SET status = 'resolved', resolved_at = now() WHERE id = $1`, [first.id]);
+    await insertSample(tenantId, hostId, 'temperature_c', 85, 1_000);
+    const evaluation = req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await resolving.query('COMMIT');
+    evaluated = await evaluation;
+  } finally {
+    resolving.release();
+  }
+
+  // The resolved incident was not escalated; the ongoing breach opened a new one.
+  assert.equal(evaluated.json.incidentsEscalated, 0);
+  assert.equal(evaluated.json.incidentsOpened, 1);
+  const rows = await pool.query('SELECT id, status, severity FROM incidents WHERE tenant_id = $1 ORDER BY opened_at', [tenantId]);
+  assert.deepEqual(rows.rows.map((r) => [r.status, r.severity]), [['resolved', 'warning'], ['open', 'critical']]);
+  const events = await pool.query(
+    `SELECT count(*)::int AS n FROM incident_events WHERE incident_id = $1 AND event_type = 'severity_changed'`,
+    [first.id]
+  );
+  assert.equal(events.rows[0].n, 0);
+});
+
 test('audit history is append-only and readable per tenant', async () => {
   await resetDb();
   const { tenantId, adminToken } = await makeTenant();
