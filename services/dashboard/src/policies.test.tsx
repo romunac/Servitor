@@ -129,14 +129,26 @@ describe('alert policies screen', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Edit Rack temperature' }));
     expect((screen.getByLabelText('Warning at (°C)') as HTMLInputElement).value).toBe('75');
     fireEvent.change(screen.getByLabelText('Warning at (°C)'), { target: { value: '78' } });
+    expect(screen.queryByText(/resolves this policy's open incidents/)).toBeNull();
+    fireEvent.change(screen.getByLabelText('Metric'), { target: { value: 'cpu_percent' } });
+    expect(screen.getByText(/because its metric changes/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Metric'), { target: { value: 'temperature_c' } });
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save policy' }));
     });
     await waitFor(() => expect(screen.getByText('v4')).toBeTruthy());
     expect(screen.getByText('78°C')).toBeTruthy();
 
+    // Turning off resolves open incidents on the server, so it asks first.
+    fireEvent.click(screen.getByRole('button', { name: 'Turn off Rack temperature' }));
+    expect(screen.getByRole('alertdialog').textContent).toContain('also resolves its open incidents');
+    fireEvent.click(screen.getByRole('button', { name: 'Keep it on' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(calls.filter((c) => c.method === 'PATCH')).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Turn off Rack temperature' }));
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Turn off Rack temperature' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Turn off and resolve' }));
     });
     await waitFor(() => expect(screen.getByText('Off')).toBeTruthy());
     const patches = calls.filter((c) => c.method === 'PATCH');

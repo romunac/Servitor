@@ -40,6 +40,9 @@ export function PoliciesView({
   const [editing, setEditing] = useState<Editing>(null);
   const [toggleError, setToggleError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // The API resolves a policy's open incidents when it is turned off, so that
+  // step asks once before it runs.
+  const [confirmingOff, setConfirmingOff] = useState<AlertPolicy | null>(null);
 
   useEffect(() => {
     if (policies.error) onError(policies.error);
@@ -48,6 +51,7 @@ export function PoliciesView({
   async function setEnabled(policy: AlertPolicy, enabled: boolean) {
     setBusyId(policy.id);
     setToggleError(null);
+    setConfirmingOff(null);
     try {
       await api.updatePolicy(tenantId, policy.id, { ...policyInput(policy), enabled });
       policies.reload();
@@ -86,6 +90,7 @@ export function PoliciesView({
           key={editing.mode === 'edit' ? editing.policy.id : 'new'}
           title={editing.mode === 'edit' ? `Edit ${editing.policy.name}` : 'New policy'}
           initial={editing.mode === 'edit' ? draftFrom(editing.policy) : emptyDraft()}
+          original={editing.mode === 'edit' ? editing.policy : undefined}
           onCancel={() => setEditing(null)}
           onSave={async (input) => {
             if (editing.mode === 'edit') await api.updatePolicy(tenantId, editing.policy.id, input);
@@ -95,6 +100,28 @@ export function PoliciesView({
           }}
           onSessionExpired={onError}
         />
+      )}
+
+      {confirmingOff && (
+        <div role="alertdialog" aria-labelledby="confirm-off-text" className="mt-4 rounded-lg border border-warn bg-panel p-4">
+          <p id="confirm-off-text" className="text-sm">
+            Turning off {confirmingOff.name} also resolves its open incidents, and it opens no new ones until it is
+            turned back on.
+          </p>
+          <div className="mt-3 flex gap-3">
+            <button
+              type="button"
+              disabled={busyId === confirmingOff.id}
+              onClick={() => void setEnabled(confirmingOff, false)}
+              className="rounded bg-accent px-3 py-1.5 text-sm font-semibold text-ink disabled:opacity-60"
+            >
+              Turn off and resolve
+            </button>
+            <button type="button" onClick={() => setConfirmingOff(null)} className="text-sm text-muted hover:text-text">
+              Keep it on
+            </button>
+          </div>
+        </div>
       )}
 
       {toggleError && (
@@ -163,7 +190,7 @@ export function PoliciesView({
                       <button
                         type="button"
                         disabled={busyId === policy.id}
-                        onClick={() => void setEnabled(policy, !policy.enabled)}
+                        onClick={() => (policy.enabled ? setConfirmingOff(policy) : void setEnabled(policy, true))}
                         className="ml-4 text-muted hover:text-text disabled:opacity-60"
                         aria-label={`${policy.enabled ? 'Turn off' : 'Turn on'} ${policy.name}`}
                       >
@@ -194,12 +221,14 @@ function policyInput(policy: AlertPolicy) {
 function PolicyForm({
   title,
   initial,
+  original,
   onSave,
   onCancel,
   onSessionExpired
 }: {
   title: string;
   initial: PolicyDraft;
+  original?: AlertPolicy;
   onSave: (input: ReturnType<typeof policyInput>) => Promise<void>;
   onCancel: () => void;
   onSessionExpired: (error: unknown) => void;
@@ -209,6 +238,7 @@ function PolicyForm({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const unit = METRICS[draft.metric].unit;
+  const resolvesIncidents = closeReason(original, draft);
 
   function set<K extends PolicyField>(field: K, value: PolicyDraft[K]) {
     setDraft((d) => ({ ...d, [field]: value }));
@@ -310,6 +340,11 @@ function PolicyForm({
           />
         </Field>
       </div>
+      {resolvesIncidents && (
+        <p className="mt-4 text-sm text-warn">
+          Saving resolves this policy's open incidents, because {resolvesIncidents}.
+        </p>
+      )}
       {saveError && (
         <p role="alert" className="mt-4 text-sm text-danger">
           {saveError}
@@ -325,6 +360,14 @@ function PolicyForm({
       </div>
     </form>
   );
+}
+
+/** Mirrors the API: turning a policy off or changing its metric resolves its open incidents. */
+function closeReason(original: AlertPolicy | undefined, draft: PolicyDraft): string | null {
+  if (!original) return null;
+  if (original.enabled && !draft.enabled) return 'it will be off';
+  if (original.metric !== draft.metric) return 'its metric changes';
+  return null;
 }
 
 function Field({ id, label, error, children }: { id: string; label: string; error?: string; children: ReactNode }) {
