@@ -384,6 +384,33 @@ test('telemetry without a bearer is refused before its body is validated', async
   assert.equal(missing.json.details, undefined);
 });
 
+test('ids written in upper case work end to end', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', {
+    email: 'admin@example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = (admin.json.tenantId as string).toUpperCase();
+  const hostId = randomUUID().toUpperCase();
+  const enrollment = await req('POST', '/v1/admin/enrollments', { tenantId, hostId }, adminToken);
+  assert.equal(enrollment.status, 201);
+  const enrolled = await req('POST', '/v1/agents/enroll', {
+    enrollmentToken: enrollment.json.enrollmentToken,
+    hostId
+  });
+  assert.equal(enrolled.status, 201, 'the agent enrols with the id as it was given');
+  const sent = await req('POST', '/v1/telemetry', telemetryBody(hostId), enrolled.json.credential as string);
+  assert.equal(sent.status, 202);
+  const hosts = await req('GET', `/v1/tenants/${tenantId}/hosts`, undefined, adminToken);
+  assert.equal(hosts.status, 200);
+  assert.deepEqual(
+    (hosts.json.hosts as { id: string }[]).map((h) => h.id),
+    [hostId.toLowerCase()]
+  );
+});
+
 test('rotation invalidates the old credential; revocation rejects telemetry immediately', async () => {
   await resetDb();
   const admin = await req('POST', '/v1/auth/register', {

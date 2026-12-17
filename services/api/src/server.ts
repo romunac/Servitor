@@ -65,8 +65,15 @@ interface AuthenticatedUser {
 
 type AuthedRequest = Request & { user?: AuthenticatedUser };
 
-const uuidSchema = z.string().uuid();
-const tenantIdSchema = z.string().uuid();
+// UUIDs are compared as strings after parsing (a credential's host against
+// a batch's, a membership's tenant against the URL's), while PostgreSQL
+// always returns them in lower case. Normalise input the same way, so an
+// id written in upper case (as macOS uuidgen prints it) is the same id.
+const uuidSchema = z
+  .string()
+  .uuid()
+  .transform((value) => value.toLowerCase());
+const tenantIdSchema = uuidSchema;
 
 function getJwtSecret(): string {
   const configured = process.env.JWT_SECRET;
@@ -149,10 +156,10 @@ function getDummyPasswordHash(): Promise<string> {
 }
 function makeBatchSchema(maxBatch: number) {
   return z.object({
-    hostId: z.string().uuid(),
+    hostId: uuidSchema,
     agentVersion: z.string().min(1).max(40),
     sequence: z.number().int().nonnegative(),
-    batchId: z.string().uuid(),
+    batchId: uuidSchema,
     metrics: z.array(metric).min(1).max(maxBatch)
   });
 }
@@ -160,7 +167,7 @@ function makeBatchSchema(maxBatch: number) {
 const registerSchema = z.object({
   email: z.string().email().max(254),
   password: z.string().min(8).max(200),
-  tenantId: z.string().uuid().optional(),
+  tenantId: uuidSchema.optional(),
   tenantName: z.string().min(1).max(200).optional(),
   role: z.enum(['tenant_admin', 'analyst', 'read_only_manager']).optional()
 });
