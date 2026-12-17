@@ -50,6 +50,7 @@ import {
   withAdvisoryLock,
   type RetentionDefaults
 } from './lifecycle.js';
+import { scheduleOfflineHostChecks } from './offline.js';
 import type pg from 'pg';
 
 type Db = Pick<pg.Pool, 'connect' | 'query'>;
@@ -2825,6 +2826,7 @@ export async function start(): Promise<void> {
   const redis = app.get('redis') as ReturnType<typeof createClient>;
   const port = Number(process.env.PORT ?? 8080);
   await redis.connect();
+  scheduleOfflineHostChecks(defaultPool, () => dispatcher.kick());
   dispatcher.start(Number(process.env.NOTIFY_DISPATCH_INTERVAL_MS) || 5000);
   scheduleLifecycleJobs();
   const server = app.listen(port, () => console.log(`Servitor API listening on ${port}`));

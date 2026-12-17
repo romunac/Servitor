@@ -34,11 +34,11 @@ interface Sample {
   observedAt: Date;
 }
 
-function setTenant(client: pg.PoolClient, tenantId: string): Promise<unknown> {
+export function setTenant(client: pg.PoolClient, tenantId: string): Promise<unknown> {
   return client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', tenantId]);
 }
 
-async function audit(
+export async function audit(
   client: pg.PoolClient,
   event: { tenantId: string; actorId?: string | null; action: string; subjectType: string; subjectId: string; details?: Record<string, unknown> }
 ): Promise<void> {
@@ -49,7 +49,7 @@ async function audit(
   );
 }
 
-async function incidentEvent(
+export async function incidentEvent(
   client: pg.PoolClient,
   row: { tenantId: string; incidentId: string; actorId?: string | null; eventType: string; fromValue?: string | null; toValue?: string | null }
 ): Promise<void> {
@@ -159,7 +159,7 @@ function recovered(value: number, policy: Policy): boolean {
   return value < policy.warningThreshold - policy.hysteresis;
 }
 
-async function recordNotificationIntent(
+export async function recordNotificationIntent(
   client: pg.PoolClient,
   tenantId: string,
   incidentId: string,

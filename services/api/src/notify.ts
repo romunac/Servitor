@@ -219,7 +219,7 @@ async function deliverIntent(
     await client.query('BEGIN');
     await client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', tenantId]);
     const incident = await client.query(
-      `SELECT i.id, i.severity, i.metric, i.current_value AS "currentValue", i.opened_at AS "openedAt",
+      `SELECT i.id, i.severity, i.metric, i.rule_key AS "ruleKey", i.current_value AS "currentValue", i.opened_at AS "openedAt",
               i.status, h.id AS "hostId", h.name AS "hostName"
        FROM incidents i JOIN hosts h ON h.id = i.host_id AND h.tenant_id = i.tenant_id
        WHERE i.id = $1 AND i.tenant_id = $2`,
@@ -267,18 +267,21 @@ async function deliverIntent(
     const severity = intent.dedupKey.split(':').pop() || String(row.severity);
     const hostLabel = (row.hostName as string | null) ?? (row.hostId as string);
     const url = opts.appBaseUrl ? `${opts.appBaseUrl.replace(/\/$/, '')}/incidents/${intent.incidentId}` : null;
+    // A host_offline incident (offline.ts) has no metric: its value is how
+    // long the host had been silent when the incident opened.
+    const offline = row.ruleKey === 'host_offline';
     const message: DeliveryMessage = {
       intentId: intent.id,
       tenantId,
       incidentId: intent.incidentId,
       channel: intent.channel,
       severity,
-      subject: `[Servitor] ${severity.toUpperCase()}: ${row.metric ?? 'metric'} on ${hostLabel}`,
+      subject: `[Servitor] ${severity.toUpperCase()}: ${offline ? 'stopped reporting' : (row.metric ?? 'metric')} on ${hostLabel}`,
       text: [
         `Severity: ${severity}`,
         `Host: ${hostLabel}`,
-        `Metric: ${row.metric ?? 'unknown'}`,
-        `Latest value: ${row.currentValue ?? 'unknown'}`,
+        offline ? 'Problem: the host has stopped sending telemetry' : `Metric: ${row.metric ?? 'unknown'}`,
+        offline ? `Silent for: ${row.currentValue ?? 'unknown'} seconds` : `Latest value: ${row.currentValue ?? 'unknown'}`,
         `Opened: ${new Date(row.openedAt as string).toISOString()}`,
         `Incident status: ${row.status}`,
         url ? `Open: ${url}` : null,
