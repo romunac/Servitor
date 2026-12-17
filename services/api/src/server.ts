@@ -1667,16 +1667,56 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
             admin.id
           ]
         );
+        // The evaluator only loads enabled policies, and an incident's rule
+        // key includes the metric, so after either change nothing would ever
+        // recover this policy's open incidents. Close them here instead.
+        const closeReason =
+          current.rows[0].enabled && !merged.enabled
+            ? 'policy_disabled'
+            : current.rows[0].metric !== merged.metric
+              ? 'policy_metric_changed'
+              : null;
+        let incidentsClosed = 0;
+        if (closeReason) {
+          const closed = await client.query(
+            `WITH open AS (
+               SELECT id, status FROM incidents
+               WHERE tenant_id = $1 AND policy_id = $2 AND status IN ('open', 'in_progress')
+               FOR UPDATE
+             )
+             UPDATE incidents i SET status = 'resolved', resolved_at = now()
+             FROM open WHERE i.id = open.id
+             RETURNING i.id, open.status AS "previousStatus"`,
+            [tenantId, policyId.data]
+          );
+          for (const row of closed.rows as { id: string; previousStatus: string }[]) {
+            await client.query(
+              `INSERT INTO incident_events (incident_id, tenant_id, actor_id, event_type, from_value, to_value)
+               VALUES ($1, $2, $3, 'resolved', $4, 'resolved')`,
+              [row.id, tenantId, admin.id, row.previousStatus]
+            );
+            await audit(client, {
+              tenantId,
+              actorId: admin.id,
+              action: 'incident_resolved',
+              subjectType: 'incident',
+              subjectId: row.id,
+              details: { reason: closeReason, policyId: policyId.data }
+            });
+          }
+          incidentsClosed = closed.rowCount ?? 0;
+        }
         await audit(client, {
           tenantId,
           actorId: admin.id,
           action: 'policy_updated',
           subjectType: 'policy',
           subjectId: policyId.data,
-          details: { version: newVersion }
+          details: { version: newVersion, ...(closeReason ? { incidentsClosed } : {}) }
         });
         await client.query('COMMIT');
         res.json({
+          incidentsClosed,
           policy: {
             id: policyId.data,
             tenantId,

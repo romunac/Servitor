@@ -520,6 +520,51 @@ test('telemetry ingestion evaluates policy and records a pending notification in
   assert.ok(intents.rows.every((row) => row.status === 'pending'));
 });
 
+test('disabling a policy or changing its metric closes its open incidents', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const hostId = await insertHost(tenantId, 60_000);
+  const disabled = await makePolicy(tenantId, adminToken, { name: 'Temp', warningThreshold: 70, criticalThreshold: 80 });
+  const switched = await makePolicy(tenantId, adminToken, {
+    name: 'CPU', metric: 'cpu_percent', warningThreshold: 70, criticalThreshold: 90, hysteresis: 5
+  });
+  const untouched = await makePolicy(tenantId, adminToken, {
+    name: 'Memory', metric: 'memory_percent', warningThreshold: 70, criticalThreshold: 90, hysteresis: 5
+  });
+  await insertSample(tenantId, hostId, 'temperature_c', 75, 5_000);
+  await insertSample(tenantId, hostId, 'cpu_percent', 80, 5_000);
+  await insertSample(tenantId, hostId, 'memory_percent', 80, 5_000);
+  const evaluated = await req('POST', `/v1/tenants/${tenantId}/evaluate`, undefined, adminToken);
+  assert.equal(evaluated.json.incidentsOpened, 3);
+
+  // A threshold change keeps incidents open; disabling closes them.
+  const tuned = await req('PATCH', `/v1/tenants/${tenantId}/policies/${disabled}`, { name: 'Temperature' }, adminToken);
+  assert.equal(tuned.json.incidentsClosed, 0);
+  const off = await req('PATCH', `/v1/tenants/${tenantId}/policies/${disabled}`, { enabled: false }, adminToken);
+  assert.equal(off.status, 200);
+  assert.equal(off.json.incidentsClosed, 1);
+  const moved = await req('PATCH', `/v1/tenants/${tenantId}/policies/${switched}`, { metric: 'memory_percent' }, adminToken);
+  assert.equal(moved.json.incidentsClosed, 1);
+
+  const rows = await pool.query(
+    `SELECT policy_id AS "policyId", status, resolved_at AS "resolvedAt" FROM incidents WHERE tenant_id = $1`,
+    [tenantId]
+  );
+  const byPolicy = new Map(rows.rows.map((r) => [r.policyId as string, r]));
+  assert.equal(byPolicy.get(disabled)?.status, 'resolved');
+  assert.ok(byPolicy.get(disabled)?.resolvedAt);
+  assert.equal(byPolicy.get(switched)?.status, 'resolved');
+  assert.equal(byPolicy.get(untouched)?.status, 'open', "another policy's incident stays open");
+
+  const trail = await pool.query(
+    `SELECT details->>'reason' AS reason FROM audit_events WHERE tenant_id = $1 AND action = 'incident_resolved' ORDER BY id`,
+    [tenantId]
+  );
+  assert.deepEqual(trail.rows.map((r) => r.reason), ['policy_disabled', 'policy_metric_changed']);
+  const events = await pool.query(`SELECT count(*)::int AS n FROM incident_events WHERE tenant_id = $1 AND event_type = 'resolved'`, [tenantId]);
+  assert.equal(events.rows[0].n, 2);
+});
+
 test('incident workflow: acknowledge, assign, notes, severity, resolve', async () => {
   await resetDb();
   const { tenantId, adminToken, userToken, userId } = await makeTenant();
