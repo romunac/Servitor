@@ -20,7 +20,9 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        # Docker Hub's official images, served from AWS's public mirror: Docker
+        # Hub rate limits and outages have failed CI before (PR #66).
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_DB: servitor_test
           POSTGRES_USER: servitor
@@ -111,7 +113,7 @@ jobs:
       - name: Check the Prometheus config and alert rules, and run the alert unit tests
         run: |
           promtool() {
-            docker run --rm -v "$GITHUB_WORKSPACE/deploy/monitoring:/m:ro" --entrypoint /bin/promtool prom/prometheus:v3.5.0 "$@"
+            docker run --rm -v "$GITHUB_WORKSPACE/deploy/monitoring:/m:ro" --entrypoint /bin/promtool quay.io/prometheus/prometheus:v3.5.0 "$@"
           }
           promtool check config --syntax-only /m/prometheus.yml
           promtool check rules /m/servitor-alerts.yml
@@ -120,7 +122,7 @@ jobs:
         run: |
           docker run --rm -e SERVITOR_DOMAIN=api.example.invalid -e ACME_EMAIL=ops@example.invalid \
             -v "$GITHUB_WORKSPACE/deploy/production/Caddyfile:/etc/caddy/Caddyfile:ro" \
-            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            public.ecr.aws/docker/library/caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
       - name: Validate the production compose file
         run: |
           mkdir -p deploy/production/secrets
@@ -135,7 +137,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Scan tracked source for secrets
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.25.0 dir --redact=100 --exit-code 1 /repo
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" ghcr.io/gitleaks/gitleaks:v8.25.0 dir --redact=100 --exit-code 1 /repo
       - uses: actions/setup-node@v7
         with:
           node-version: 26
