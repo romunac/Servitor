@@ -15,6 +15,7 @@ import { HostView } from './components/HostView';
 import { IncidentDetailView } from './components/IncidentDetailView';
 import { IncidentsView } from './components/IncidentsView';
 import { LoginForm } from './components/LoginForm';
+import { PoliciesView } from './components/PoliciesView';
 import { useLiveFleet, type LiveMode } from './liveFleet';
 import { useIncidents, useMembers, type Polled } from './useFleet';
 
@@ -25,7 +26,8 @@ type Route =
   | { view: 'fleet' }
   | { view: 'host'; hostId: string }
   | { view: 'incidents' }
-  | { view: 'incident'; incidentId: string };
+  | { view: 'incident'; incidentId: string }
+  | { view: 'policies' };
 
 const UUID = '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})';
 const HOST_HASH = new RegExp(`^#/hosts/${UUID}$`, 'i');
@@ -37,6 +39,7 @@ export function routeFromHash(hash: string): Route {
   const incident = INCIDENT_HASH.exec(hash)?.[1];
   if (incident) return { view: 'incident', incidentId: incident };
   if (hash === '#/incidents') return { view: 'incidents' };
+  if (hash === '#/policies') return { view: 'policies' };
   return { view: 'fleet' };
 }
 
@@ -254,11 +257,12 @@ function TenantDashboard({
   const memberNames = new Map(memberList.map((m) => [m.id, m.email]));
   const activeIncidents = (incidents.data ?? []).filter((i) => i.status !== 'resolved').length;
   const onIncidents = route.view === 'incidents' || route.view === 'incident';
+  const onPolicies = route.view === 'policies';
 
   return (
     <>
       <nav aria-label="Sections" className="mb-6 flex gap-1 border-b border-line">
-        <NavLink href="#" current={!onIncidents}>
+        <NavLink href="#" current={!onIncidents && !onPolicies}>
           Fleet
         </NavLink>
         <NavLink href="#/incidents" current={onIncidents}>
@@ -266,6 +270,9 @@ function TenantDashboard({
           {activeIncidents > 0 && (
             <span className="ml-2 rounded-full bg-danger px-2 py-0.5 text-xs font-semibold text-ink">{activeIncidents}</span>
           )}
+        </NavLink>
+        <NavLink href="#/policies" current={onPolicies}>
+          Policies
         </NavLink>
       </nav>
       {fleet.error !== null && fleet.mode !== 'live' && (
@@ -383,6 +390,8 @@ function RouteView({
           onError={onError}
         />
       );
+    case 'policies':
+      return <PoliciesView api={api} tenantId={tenant.id} canEdit={tenant.role === 'tenant_admin'} onError={onError} />;
     case 'fleet':
       return <FleetView snapshot={snapshot} now={now} liveMode={liveMode} onOpenHost={(id) => go(`#/hosts/${id}`)} />;
   }

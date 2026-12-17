@@ -117,6 +117,24 @@ export interface Member {
   role: Role;
 }
 
+export interface AlertPolicyInput {
+  name: string;
+  metric: MetricName;
+  warningThreshold: number;
+  criticalThreshold: number;
+  sustainedSeconds: number;
+  hysteresis: number;
+  enabled: boolean;
+}
+
+export interface AlertPolicy extends AlertPolicyInput {
+  id: string;
+  tenantId: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface TokenResponse {
   accessToken: string;
   refreshToken: string;
@@ -142,6 +160,8 @@ export class SessionExpiredError extends Error {
 }
 
 const REFRESH_TOKEN_KEY = 'servitor.refreshToken';
+
+type HttpMethod = 'GET' | 'POST' | 'PATCH';
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -217,6 +237,19 @@ export class ApiClient {
 
   members(tenantId: string): Promise<{ members: Member[] }> {
     return this.get(`${tenantPath(tenantId)}/members`);
+  }
+
+  policies(tenantId: string): Promise<{ policies: AlertPolicy[] }> {
+    return this.get(`${tenantPath(tenantId)}/policies`);
+  }
+
+  createPolicy(tenantId: string, input: AlertPolicyInput): Promise<unknown> {
+    return this.request('POST', `${tenantPath(tenantId)}/policies`, input);
+  }
+
+  /** Sends every field, so the result does not depend on how the API merges a partial update. */
+  updatePolicy(tenantId: string, policyId: string, input: AlertPolicyInput): Promise<unknown> {
+    return this.request('PATCH', `${tenantPath(tenantId)}/policies/${encodeURIComponent(policyId)}`, input);
   }
 
   acknowledgeIncident(tenantId: string, incidentId: string): Promise<unknown> {
@@ -332,7 +365,7 @@ export class ApiClient {
     return this.request<T>('POST', path, body);
   }
 
-  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
     if (!this.accessToken) await this.refresh();
     let response = await this.send(method, path, body);
     if (response.status === 401) {
@@ -355,7 +388,7 @@ export class ApiClient {
     });
   }
 
-  private send(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
+  private send(method: HttpMethod, path: string, body?: unknown): Promise<Response> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.accessToken ?? ''}` };
     if (body !== undefined) headers['content-type'] = 'application/json';
     return this.fetchImpl(`${this.baseUrl}${path}`, {
