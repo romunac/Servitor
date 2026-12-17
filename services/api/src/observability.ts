@@ -1,7 +1,16 @@
 import * as Sentry from '@sentry/node';
 
 /** Which part of the API an error came from, as a Sentry tag. */
-export type Component = 'ingest' | 'evaluate' | 'notify' | 'lifecycle' | 'jobs' | 'migrate' | 'startup';
+export type Component =
+  | 'ingest'
+  | 'evaluate'
+  | 'notify'
+  | 'lifecycle'
+  | 'jobs'
+  | 'migrate'
+  | 'startup'
+  | 'database'
+  | 'redis';
 
 /**
  * Reports an error that the code catches and handles itself, so it never

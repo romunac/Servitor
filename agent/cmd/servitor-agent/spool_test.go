@@ -184,17 +184,22 @@ func TestDeliverSpoolsTransientFailuresAndDropsRejected(t *testing.T) {
 		t.Fatal("delivery state should record the outage")
 	}
 
-	// An invalid batch is never spooled, outage or not.
-	d.deliver(server.URL, "c", path, []byte(`{"id":"invalid"}`), client)
-	if got := readSpool(t, path); len(got) != 1 {
-		t.Fatalf("an invalid batch was spooled: %q", got)
+	// While the spool is blocked, a new batch queues behind it unsent: one
+	// request per tick (the flush attempt), and order is kept.
+	before := len(api.bodies())
+	d.deliver(server.URL, "c", path, []byte(`{"id":"b"}`), client)
+	if sent := len(api.bodies()) - before; sent != 1 {
+		t.Fatalf("made %d requests during the outage, want 1 (the flush attempt)", sent)
+	}
+	if got := readSpool(t, path); len(got) != 2 || got[0] != `{"id":"a"}` || got[1] != `{"id":"b"}` {
+		t.Fatalf("spool during outage = %q, want a then b", got)
 	}
 
 	// Recovery: the spool drains in order before the new batch.
 	mu.Lock()
 	status = http.StatusAccepted
 	mu.Unlock()
-	d.deliver(server.URL, "c", path, []byte(`{"id":"b"}`), client)
+	d.deliver(server.URL, "c", path, []byte(`{"id":"c"}`), client)
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("spool should be drained after recovery (stat err = %v)", err)
 	}
@@ -202,8 +207,54 @@ func TestDeliverSpoolsTransientFailuresAndDropsRejected(t *testing.T) {
 		t.Fatal("delivery state should record the recovery")
 	}
 	got := api.bodies()
-	if n := len(got); n < 2 || got[n-2] != `{"id":"a"}` || got[n-1] != `{"id":"b"}` {
-		t.Fatalf("sent = %q, want the spooled batch before the new one", got)
+	if n := len(got); n < 3 || got[n-3] != `{"id":"a"}` || got[n-2] != `{"id":"b"}` || got[n-1] != `{"id":"c"}` {
+		t.Fatalf("sent = %q, want the spooled batches before the new one", got)
+	}
+
+	// An invalid batch is dropped, never spooled.
+	d.deliver(server.URL, "c", path, []byte(`{"id":"invalid"}`), client)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("an invalid batch was spooled (stat err = %v)", err)
+	}
+}
+
+func TestFlushLeavesSpoolUntouchedWhenFirstBatchFails(t *testing.T) {
+	// During an outage the first batch fails on every tick; the spool file
+	// must not be rewritten (and synced) each time.
+	api := &stubAPI{status: func(string) int { return http.StatusServiceUnavailable }}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	path := writeSpool(t, `{"id":"a"}`, `{"id":"b"}`)
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	err := flush(server.URL, "c", path, server.Client())
+	var blocked *spoolBlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("flush error = %v, want a spoolBlockedError", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(old) {
+		t.Fatalf("spool was rewritten (mtime %v, want %v)", info.ModTime(), old)
+	}
+}
+
+func TestAppendBoundedStartsANewLineAfterACutShortOne(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spool.jsonl")
+	if err := os.WriteFile(path, []byte(`{"id":"a"}`+"\n"+`{"id":"tru`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendBounded(path, []byte(`{"id":"b"}`), spoolLimit); err != nil {
+		t.Fatal(err)
+	}
+	got := readSpool(t, path)
+	if len(got) != 3 || got[1] != `{"id":"tru` || got[2] != `{"id":"b"}` {
+		t.Fatalf("spool = %q, want the new batch on its own line", got)
 	}
 }
 

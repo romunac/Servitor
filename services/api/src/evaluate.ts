@@ -34,11 +34,11 @@ interface Sample {
   observedAt: Date;
 }
 
-function setTenant(client: pg.PoolClient, tenantId: string): Promise<unknown> {
+export function setTenant(client: pg.PoolClient, tenantId: string): Promise<unknown> {
   return client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', tenantId]);
 }
 
-async function audit(
+export async function audit(
   client: pg.PoolClient,
   event: { tenantId: string; actorId?: string | null; action: string; subjectType: string; subjectId: string; details?: Record<string, unknown> }
 ): Promise<void> {
@@ -49,7 +49,7 @@ async function audit(
   );
 }
 
-async function incidentEvent(
+export async function incidentEvent(
   client: pg.PoolClient,
   row: { tenantId: string; incidentId: string; actorId?: string | null; eventType: string; fromValue?: string | null; toValue?: string | null }
 ): Promise<void> {
@@ -82,24 +82,76 @@ function breachLevel(value: number, policy: Policy): Severity | null {
 }
 
 /**
- * True when the breach held for the whole sustained window: every sample in
- * [now - sustained, now] breaches at `level`, and at least one sample is
- * at least `sustained` old (or sustained is 0, when the latest sample is
- * enough).
+ * One reading per batch for a host and metric: the highest value among the
+ * batch's samples. A host with several temperature sensors sends one sample
+ * per sensor in each batch, so this judges it by its hottest sensor rather
+ * than by whichever sensor's row happens to sort first.
  */
-function sustainedBreach(samples: Sample[], level: Severity, policy: Policy, now: Date): boolean {
-  if (samples.length === 0) return false;
-  const sustainedMs = policy.sustainedSeconds * 1000;
-  if (sustainedMs === 0) return breachLevel(samples[0].value, policy) === level;
-  const windowStart = now.getTime() - sustainedMs;
-  const inWindow = samples.filter((s) => s.observedAt.getTime() >= windowStart);
-  if (inWindow.length === 0) return false;
-  if (!inWindow.every((s) => breachLevel(s.value, policy) === level)) return false;
-  // The breach must have started at or before the window start: the oldest
-  // sample we have must predate the window, or the earliest in-window
-  // sample must itself be at the window start (continuous from before).
-  const oldest = samples[samples.length - 1];
-  return oldest.observedAt.getTime() <= windowStart;
+const BATCH_READINGS = `SELECT max(value) AS value, max(observed_at) AS "observedAt"
+  FROM metric_samples
+  WHERE tenant_id = $1 AND host_id = $2 AND name = $3 AND observed_at <= $4 AND observed_at >= $5
+  GROUP BY batch_id`;
+
+async function latestReading(
+  client: pg.PoolClient,
+  tenantId: string,
+  hostId: string,
+  metric: string,
+  latestAcceptable: Date,
+  oldestAcceptable: Date
+): Promise<Sample | undefined> {
+  const latest = await client.query(`${BATCH_READINGS} ORDER BY max(observed_at) DESC LIMIT 1`, [
+    tenantId,
+    hostId,
+    metric,
+    latestAcceptable,
+    oldestAcceptable
+  ]);
+  const row = latest.rows[0] as { value: unknown; observedAt: unknown } | undefined;
+  if (!row) return undefined;
+  const sample = { value: Number(row.value), observedAt: new Date(row.observedAt as string | Date) };
+  return Number.isFinite(sample.value) && !Number.isNaN(sample.observedAt.getTime()) ? sample : undefined;
+}
+
+/**
+ * True when the breach held for the whole sustained window: every reading in
+ * [now - sustained, now] breaches at `level`, and the host has a reading from
+ * before the window start, so the window is fully covered. With sustained 0
+ * the latest reading (which already breaches at `level`) is enough.
+ *
+ * The check runs over the whole window in SQL. breachLevel rises with the
+ * value, so every reading breaches at `level` exactly when the lowest and the
+ * highest reading do; no row limit can cut the window short.
+ */
+async function sustainedBreach(
+  client: pg.PoolClient,
+  tenantId: string,
+  hostId: string,
+  policy: Policy,
+  level: Severity,
+  now: Date,
+  latestAcceptable: Date,
+  oldestAcceptable: Date
+): Promise<boolean> {
+  if (policy.sustainedSeconds === 0) return true;
+  const windowStart = new Date(now.getTime() - policy.sustainedSeconds * 1000);
+  if (windowStart < oldestAcceptable) return false;
+  const window = await client.query(
+    `SELECT min(value) AS lo, max(value) AS hi, count(*)::int AS n FROM (${BATCH_READINGS}) readings`,
+    [tenantId, hostId, policy.metric, latestAcceptable, windowStart]
+  );
+  const { lo, hi, n } = window.rows[0] as { lo: unknown; hi: unknown; n: number };
+  if (n === 0) return false;
+  const [low, high] = [Number(lo), Number(hi)];
+  if (!Number.isFinite(low) || !Number.isFinite(high)) return false;
+  if (breachLevel(low, policy) !== level || breachLevel(high, policy) !== level) return false;
+  const before = await client.query(
+    `SELECT 1 FROM metric_samples
+     WHERE tenant_id = $1 AND host_id = $2 AND name = $3 AND observed_at < $4 AND observed_at >= $5
+     LIMIT 1`,
+    [tenantId, hostId, policy.metric, windowStart, oldestAcceptable]
+  );
+  return (before.rowCount ?? 0) > 0;
 }
 
 /** Recovery: value below the warning threshold minus hysteresis — fully clear. */
@@ -107,7 +159,7 @@ function recovered(value: number, policy: Policy): boolean {
   return value < policy.warningThreshold - policy.hysteresis;
 }
 
-async function recordNotificationIntent(
+export async function recordNotificationIntent(
   client: pg.PoolClient,
   tenantId: string,
   incidentId: string,
@@ -160,7 +212,9 @@ export async function evaluateTenant(db: Db, tenantId: string, now = new Date())
        FROM alert_policies WHERE tenant_id = $1 AND enabled = true ORDER BY created_at`,
       [tenantId]
     );
-    const hosts = await client.query('SELECT id FROM hosts WHERE tenant_id = $1', [tenantId]);
+    // A fixed order: incident rows are locked per host below, and two
+    // evaluations of one tenant must take those locks in the same order.
+    const hosts = await client.query('SELECT id FROM hosts WHERE tenant_id = $1 ORDER BY id', [tenantId]);
     const latestAcceptable = new Date(now.getTime() + MAX_FUTURE_SKEW_MS);
     const oldestAcceptable = new Date(now.getTime() - MAX_SAMPLE_AGE_MS);
     result.policiesEvaluated = policies.rowCount ?? 0;
@@ -189,22 +243,13 @@ export async function evaluateTenant(db: Db, tenantId: string, now = new Date())
         // Only samples inside the accepted time window count: rows dated in
         // the future (beyond clock skew) would otherwise stay "latest"
         // forever and hold an incident open or suppress recovery.
-        const samples = await client.query(
-          `SELECT value, observed_at AS "observedAt" FROM metric_samples
-           WHERE tenant_id = $1 AND host_id = $2 AND name = $3
-             AND observed_at <= $4 AND observed_at >= $5
-           ORDER BY observed_at DESC LIMIT 50`,
-          [tenantId, hostId, policy.metric, latestAcceptable, oldestAcceptable]
-        );
-        const rows = (samples.rows as { value: unknown; observedAt: unknown }[])
-          .map((r) => ({ value: Number(r.value), observedAt: new Date(r.observedAt as string | Date) }))
-          .filter((r) => Number.isFinite(r.value) && !Number.isNaN(r.observedAt.getTime())) as Sample[];
-        const latest = rows[0];
+        const latest = await latestReading(client, tenantId, hostId, policy.metric, latestAcceptable, oldestAcceptable);
         const ruleKey = `policy:${policy.id}:${policy.metric}`;
 
         const open = await client.query(
           `SELECT id, severity, status FROM incidents
-           WHERE tenant_id = $1 AND host_id = $2 AND rule_key = $3 AND status IN ('open', 'in_progress')`,
+           WHERE tenant_id = $1 AND host_id = $2 AND rule_key = $3 AND status IN ('open', 'in_progress')
+           FOR UPDATE`,
           [tenantId, hostId, ruleKey]
         );
 
@@ -213,7 +258,10 @@ export async function evaluateTenant(db: Db, tenantId: string, now = new Date())
         }
         const level = breachLevel(latest.value, policy);
 
-        if (level && sustainedBreach(rows, level, policy, now)) {
+        if (
+          level &&
+          (await sustainedBreach(client, tenantId, hostId, policy, level, now, latestAcceptable, oldestAcceptable))
+        ) {
           if (open.rowCount === 0) {
             const created = await client.query(
               `INSERT INTO incidents (tenant_id, host_id, rule_key, severity, status, policy_id, policy_version, metric, current_value)
