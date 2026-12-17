@@ -212,7 +212,9 @@ export async function evaluateTenant(db: Db, tenantId: string, now = new Date())
        FROM alert_policies WHERE tenant_id = $1 AND enabled = true ORDER BY created_at`,
       [tenantId]
     );
-    const hosts = await client.query('SELECT id FROM hosts WHERE tenant_id = $1', [tenantId]);
+    // A fixed order: incident rows are locked per host below, and two
+    // evaluations of one tenant must take those locks in the same order.
+    const hosts = await client.query('SELECT id FROM hosts WHERE tenant_id = $1 ORDER BY id', [tenantId]);
     const latestAcceptable = new Date(now.getTime() + MAX_FUTURE_SKEW_MS);
     const oldestAcceptable = new Date(now.getTime() - MAX_SAMPLE_AGE_MS);
     result.policiesEvaluated = policies.rowCount ?? 0;
@@ -246,7 +248,8 @@ export async function evaluateTenant(db: Db, tenantId: string, now = new Date())
 
         const open = await client.query(
           `SELECT id, severity, status FROM incidents
-           WHERE tenant_id = $1 AND host_id = $2 AND rule_key = $3 AND status IN ('open', 'in_progress')`,
+           WHERE tenant_id = $1 AND host_id = $2 AND rule_key = $3 AND status IN ('open', 'in_progress')
+           FOR UPDATE`,
           [tenantId, hostId, ruleKey]
         );
 

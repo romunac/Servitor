@@ -45,7 +45,7 @@ docker compose -f deploy/production/compose.yaml --env-file deploy/production/.e
 Migrations are additive and idempotent (`IF NOT EXISTS`, `ON CONFLICT`). The one-shot `migrate` service runs them before the API starts, and the API does not start if they fail.
 
 1. Before an upgrade, take an on-demand backup or note the PITR timestamp. Then run the [restore drill](postgres-backup-restore.md) against the new migrations.
-2. Deploy the new image (`SERVITOR_API_IMAGE=<tag>`). `migrate` runs first, then the API.
+2. Deploy the new image (`SERVITOR_API_IMAGE=<tag>`). `migrate` runs first, then the API. On `SIGTERM` the old API stops taking connections, lets requests in flight and the notifier's current batch finish, ends dashboard streams with a `server_shutdown` event, and exits within 8 seconds (logged as `shutdown_started` and `shutdown_finished`). Keep Docker's stop grace period at 10 seconds or more.
 3. **Application rollback:** redeploy the previous image tag. Because migrations only add columns, tables and constraints, the previous version runs against the newer schema.
 4. **Schema rollback:** there are no down-migrations. If a migration itself must be undone, restore the pre-upgrade backup or PITR point into a new database, check it, and point `DATABASE_URL` at it. This loses writes made after the backup; record the decision and the gap.
 
@@ -57,7 +57,7 @@ Migrations are additive and idempotent (`IF NOT EXISTS`, `ON CONFLICT`). The one
 - which notification channels are configured;
 - notification intents by channel and status, and the age of the oldest pending one;
 - whether retention enforcement is on (`servitor_retention_enforcement_enabled`);
-- telemetry batches by result (`servitor_telemetry_batches_total`, `result` is `accepted`, `duplicate`, `invalid`, `unauthorized`, `forbidden` or `error`), samples stored (`servitor_telemetry_samples_total`), and the time to store an accepted or duplicate batch (`servitor_telemetry_ingest_duration_seconds`, a histogram). These are counted in each API process and start from zero when it restarts. A body that is not JSON or is over the size limit is refused before the route and is not counted;
+- telemetry batches by result (`servitor_telemetry_batches_total`, `result` is `accepted`, `duplicate`, `invalid`, `unauthorized`, `forbidden`, `rate_limited` or `error`; each agent credential may send `TELEMETRY_RATE_LIMIT_PER_MINUTE` batches a minute to each API instance, 600 by default, and an agent that gets `rate_limited` keeps the batch spooled and sends it later), samples stored (`servitor_telemetry_samples_total`), and the time to store an accepted or duplicate batch (`servitor_telemetry_ingest_duration_seconds`, a histogram). These are counted in each API process and start from zero when it restarts. A body that is not JSON or is over the size limit is refused before the route and is not counted;
 - hosts by time since their last accepted batch (`servitor_hosts_by_heartbeat`, `heartbeat` is `recent` under 5 minutes, `late` from 5 to 30 minutes, `lost` after that), across all tenants;
 - the last successful lifecycle job and failed runs in the last 24 hours, labelled `lifecycle_job` (`retention` or `tenant_deletion`). The label is not `job`, because Prometheus sets `job` to the scrape job and would rename an exposed `job` label to `exported_job`.
 
@@ -102,4 +102,4 @@ Every response carries an `X-Request-Id` header. The API keeps a client's own `X
 - Production backup configuration, and a restore of a *real* backup into an isolated instance, with recovery point (RPO) and recovery time (RTO) objectives agreed and measured.
 - A Prometheus/Alertmanager deployment wired to an on-call destination, with each alert fired once in a test.
 - An approved retention policy, then `RETENTION_ENFORCEMENT_ENABLED=true` and the first verified run.
-- A provider sandbox delivery test (#17) and a published agent release with an installed-host drill (#18).
+- A provider sandbox delivery test (#17) and an installed-host upgrade and rollback drill of the published agent release (#18).

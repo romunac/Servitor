@@ -35,6 +35,7 @@ test('telemetry result labels', () => {
   assert.equal(telemetryResult(202, true), 'duplicate');
   assert.equal(telemetryResult(400, false), 'invalid');
   assert.equal(telemetryResult(413, false), 'invalid');
+  assert.equal(telemetryResult(429, false), 'rate_limited');
   assert.equal(telemetryResult(401, false), 'unauthorized');
   assert.equal(telemetryResult(403, false), 'forbidden');
   assert.equal(telemetryResult(500, false), 'error');

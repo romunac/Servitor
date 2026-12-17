@@ -5,7 +5,9 @@ package collect
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func fakeRoot(t *testing.T, files map[string]string) {
@@ -70,6 +72,33 @@ func TestMemoryPercent(t *testing.T) {
 	}
 	if got != 75 {
 		t.Fatalf("memory = %v, want 75", got)
+	}
+}
+
+func TestMemoryPercentWithoutMemAvailable(t *testing.T) {
+	fakeRoot(t, map[string]string{
+		"proc/meminfo": "MemTotal:       1000 kB\nMemFree:         100 kB\nBuffers:          50 kB\nCached:          150 kB\n",
+	})
+	got, err := memoryPercent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 70 {
+		t.Fatalf("memory = %v, want 70 (free + buffers + cached counted as available)", got)
+	}
+}
+
+func TestLimitCutsAtACharacterBoundary(t *testing.T) {
+	long := strings.Repeat("a", 99) + "é" + "tail" // "é" is two bytes, at bytes 99-100
+	got := limit(long)
+	if !utf8.ValidString(got) {
+		t.Fatalf("limit returned invalid UTF-8: %q", got)
+	}
+	if got != strings.Repeat("a", 99) {
+		t.Fatalf("limit = %q, want the 99 a's before the split character", got)
+	}
+	if limit("short") != "short" {
+		t.Fatal("a short source must be kept as it is")
 	}
 }
 
@@ -174,5 +203,31 @@ func TestNoSensorsIsReportedAsEmptyNotZero(t *testing.T) {
 	}
 	if m := temperatures(); len(m) != 0 {
 		t.Fatalf("temperatures() = %+v; a missing sensor must not become a reading", m)
+	}
+}
+
+func TestCPUPercentCoversTheWholeIntervalBetweenReads(t *testing.T) {
+	fakeRoot(t, map[string]string{"proc/stat": "cpu  100 0 100 800 0 0 0 0 0 0\n"})
+	lastCPU = cpuSample{}
+	t.Cleanup(func() { lastCPU = cpuSample{} })
+	if _, err := cpuPercent(); err == nil {
+		t.Fatal("first read with unchanged counters should report no elapsed time")
+	}
+
+	// Between two reads, 400 jiffies passed and 300 of them were busy.
+	lastCPU = cpuSample{total: 1000, idle: 800, ok: true}
+	path := filepath.Join(root, "proc/stat")
+	if err := os.WriteFile(path, []byte("cpu  300 0 200 900 0 0 0 0 0 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cpuPercent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 75 {
+		t.Fatalf("busy = %v, want 75 over the whole interval", got)
+	}
+	if lastCPU.total != 1400 || lastCPU.idle != 900 {
+		t.Fatalf("lastCPU = %+v, want the new reading kept for the next sample", lastCPU)
 	}
 }

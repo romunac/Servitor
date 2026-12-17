@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Metric struct {
@@ -82,6 +83,9 @@ func parseCPULine(line string) (total, idle uint64, err error) {
 		if e != nil {
 			return 0, 0, e
 		}
+		if total+n < total { // a counter sum that wraps cannot be real
+			return 0, 0, os.ErrInvalid
+		}
 		total += n
 		if i == 3 || i == 4 { // idle, iowait
 			idle += n
@@ -90,17 +94,43 @@ func parseCPULine(line string) (total, idle uint64, err error) {
 	return total, idle, nil
 }
 
+// cpuSample is the previous reading of /proc/stat. CPU use is measured
+// between consecutive calls to Read, so each sample covers the whole
+// interval since the last one: a burst between samples counts, where a
+// short window taken at sample time would miss it.
+type cpuSample struct {
+	total, idle uint64
+	ok          bool
+}
+
+var lastCPU cpuSample
+
+// firstCPUWindow is how long the very first reading waits, when there is no
+// earlier reading to measure from.
+const firstCPUWindow = 100 * time.Millisecond
+
 func cpuPercent() (float64, error) {
-	t1, i1, err := readCPUTimes()
-	if err != nil {
-		return 0, err
-	}
-	time.Sleep(100 * time.Millisecond)
 	t2, i2, err := readCPUTimes()
 	if err != nil {
+		lastCPU = cpuSample{}
 		return 0, err
 	}
-	return busyPercent(t1, i1, t2, i2)
+	prev := lastCPU
+	lastCPU = cpuSample{total: t2, idle: i2, ok: true}
+	if prev.ok {
+		if busy, err := busyPercent(prev.total, prev.idle, t2, i2); err == nil {
+			return busy, nil
+		}
+		// Counters went backwards or did not move: measure a fresh window.
+	}
+	time.Sleep(firstCPUWindow)
+	t3, i3, err := readCPUTimes()
+	if err != nil {
+		lastCPU = cpuSample{}
+		return 0, err
+	}
+	lastCPU = cpuSample{total: t3, idle: i3, ok: true}
+	return busyPercent(t2, i2, t3, i3)
 }
 
 func busyPercent(t1, i1, t2, i2 uint64) (float64, error) {
@@ -128,11 +158,17 @@ func memoryPercent() (float64, error) {
 			}
 		}
 	}
-	total, available := values["MemTotal"], values["MemAvailable"]
+	total := values["MemTotal"]
 	if total == 0 {
 		return 0, os.ErrInvalid
 	}
-	return 100 * (total - available) / total, nil
+	available, ok := values["MemAvailable"]
+	if !ok {
+		// Kernels before 3.14 have no MemAvailable. Without this estimate a
+		// missing field read as zero and the host showed 100% memory used.
+		available = values["MemFree"] + values["Buffers"] + values["Cached"]
+	}
+	return clampPercent(100 * (total - available) / total), nil
 }
 
 // SensorReport describes one discovered temperature input, whether or not
@@ -249,11 +285,17 @@ func readTrimmed(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
-// limit keeps a source within the API's 100-character limit.
+// limit keeps a source within the API's 100-character limit. It cuts at a
+// character boundary, so a long non-ASCII label never ends in half a
+// character (which JSON encoding would turn into U+FFFD).
 func limit(s string) string {
 	const max = 100
 	if len(s) <= max {
 		return s
 	}
-	return s[:max]
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
