@@ -460,3 +460,12 @@ test('web push subscription API: https only, tenant scoped, owner or admin may d
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('migrations: one list, numbered in order, and safe to apply twice', async () => {
+  const { applyMigrations: applySchema, migrationFiles } = await import('./schema.js');
+  const names = await migrationFiles();
+  assert.ok(names.length >= 4);
+  names.forEach((name, i) => assert.equal(name.slice(0, 3), String(i + 1).padStart(3, '0'), `${name} is out of sequence`));
+  // Already applied by before(); a second run must change nothing and not fail.
+  assert.deepEqual(await applySchema(pool), names);
+});
