@@ -126,6 +126,55 @@ test('login rejects a wrong password and accepts the right one; refresh rotates'
   assert.equal(afterLogout.status, 401);
 });
 
+test('email addresses are matched without regard to letter case', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', {
+    email: 'Admin@Example.com',
+    password: 'password-one',
+    tenantName: 'Acme'
+  });
+  assert.equal(admin.status, 201);
+  assert.equal((admin.json.user as { email: string }).email, 'admin@example.com');
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+
+  const lower = await req('POST', '/v1/auth/login', { email: 'admin@example.com', password: 'password-one' });
+  assert.equal(lower.status, 200);
+  const shouted = await req('POST', '/v1/auth/login', { email: 'ADMIN@EXAMPLE.COM', password: 'password-one' });
+  assert.equal(shouted.status, 200);
+
+  // The same mailbox in other capitals is not a second account: the admin
+  // route finds the existing member (and keeps its role here).
+  const dup = await req(
+    'POST',
+    '/v1/admin/users',
+    { tenantId, email: 'ADMIN@example.COM', password: 'password-two', role: 'tenant_admin' },
+    adminToken
+  );
+  assert.equal(dup.status, 201);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM users')).rows[0].n, 1);
+  const dupRegister = await req(
+    'POST',
+    '/v1/auth/register',
+    { tenantId, email: 'aDmIn@example.com', password: 'password-two' },
+    adminToken
+  );
+  assert.equal(dupRegister.status, 409);
+
+  // An account stored with capitals before this rule can still sign in.
+  const legacyUser = await req(
+    'POST',
+    '/v1/admin/users',
+    { tenantId, email: 'legacy@example.com', password: 'password-three', role: 'analyst' },
+    adminToken
+  );
+  assert.equal(legacyUser.status, 201);
+  await pool.query(`UPDATE users SET email = 'Legacy@Example.com' WHERE email = 'legacy@example.com'`);
+  const legacy = await req('POST', '/v1/auth/login', { email: 'legacy@example.com', password: 'password-three' });
+  assert.equal(legacy.status, 200);
+  assert.equal((legacy.json.user as { email: string }).email, 'Legacy@Example.com');
+});
+
 test('GET /v1/me returns the signed-in user and only their own tenants', async () => {
   await resetDb();
   const admin = await req('POST', '/v1/auth/register', {

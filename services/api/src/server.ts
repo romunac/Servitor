@@ -16,6 +16,7 @@ import {
   hasRole,
   isRole,
   matchesHash,
+  normalizeEmail,
   randomToken,
   sha256Hex,
   signJwt,
@@ -596,7 +597,8 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
         return;
       }
-      const { email, password, tenantId, tenantName, role } = parsed.data;
+      const { password, tenantId, tenantName, role } = parsed.data;
+      const email = normalizeEmail(parsed.data.email);
       const passwordHash = await hashPasswordAsync(password);
       const client = await db.connect();
       try {
@@ -639,7 +641,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         const admin = await requireTenant(req as AuthedRequest, res, tenantId, 'tenant_admin');
         if (!admin) return;
         await client.query('BEGIN');
-        let user = await client.query('SELECT id, email FROM users WHERE email = $1', [email]);
+        let user = await client.query('SELECT id, email FROM users WHERE lower(email) = $1 LIMIT 1', [email]);
         if (user.rowCount === 0) {
           user = await client.query(
             'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
@@ -693,13 +695,19 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
         return;
       }
-      const { email, password } = parsed.data;
+      const { password } = parsed.data;
       // Verify the password before taking a pool connection, and off the
       // event loop (async scrypt): slow hashing must neither block other
       // requests nor pin database connections. When the user does not
       // exist, verify against a dummy hash computed once, so the timing
       // does not reveal whether the email is registered.
-      const found = await db.query('SELECT id, email, password_hash FROM users WHERE email = $1', [email]);
+      // Older accounts may be stored with capitals; if two differ only in
+      // case, the one spelled exactly as typed wins, then the oldest.
+      const found = await db.query(
+        `SELECT id, email, password_hash FROM users WHERE lower(email) = $1
+         ORDER BY (email = $2) DESC, created_at LIMIT 1`,
+        [normalizeEmail(parsed.data.email), parsed.data.email]
+      );
       const storedHash = found.rowCount ? (found.rows[0].password_hash as string) : await getDummyPasswordHash();
       const passwordOk = await verifyPasswordAsync(password, storedHash);
       if (!found.rowCount || !passwordOk) {
@@ -707,6 +715,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         return;
       }
       const userId = found.rows[0].id as string;
+      const email = found.rows[0].email as string;
       const client = await db.connect();
       try {
         await client.query('BEGIN');
@@ -827,14 +836,15 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         res.status(400).json({ error: 'invalid_payload', details: parsed.error.flatten() });
         return;
       }
-      const { tenantId, email, password, role } = parsed.data;
+      const { tenantId, password, role } = parsed.data;
+      const email = normalizeEmail(parsed.data.email);
       const admin = await requireTenant(req, res, tenantId, 'tenant_admin');
       if (!admin) return;
       const passwordHash = await hashPasswordAsync(password);
       const client = await db.connect();
       try {
         await client.query('BEGIN');
-        let user = await client.query('SELECT id, email FROM users WHERE email = $1', [email]);
+        let user = await client.query('SELECT id, email FROM users WHERE lower(email) = $1 LIMIT 1', [email]);
         if (user.rowCount === 0) {
           user = await client.query(
             'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
