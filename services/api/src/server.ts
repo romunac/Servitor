@@ -28,6 +28,7 @@ import { pool as defaultPool } from './store.js';
 import { finalErrorHandler } from './errors.js';
 import { createIngestMetrics, requestIdFrom, telemetryResult } from './metrics.js';
 import { flushErrors, reportError, withMonitor } from './observability.js';
+import { onShutdownSignal, shutdown } from './shutdown.js';
 import {
   evaluateTenant,
   healthState,
@@ -442,14 +443,23 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   });
   app.use(express.json({ limit: '256kb', strict: true }));
   app.set('redis', redis);
+  // Called once on shutdown: ends live streams with an "end" event, starts
+  // no new alert evaluations, and waits for the ones running.
+  app.set('drain', async (): Promise<void> => {
+    evaluationsStopped = true;
+    for (const end of [...streamEnders]) end('server_shutdown');
+    await Promise.allSettled([...evaluationsInFlight]);
+  });
   const ingestMetrics = createIngestMetrics();
 
   const devWarning = devSharedTokenWarning();
   if (devWarning) console.warn(devWarning);
 
-  // Open fleet streams, per user and in total (see MAX_STREAMS_PER_USER).
+  // Open fleet streams, per user and in total (see MAX_STREAMS_PER_USER),
+  // and a way to end each one cleanly when the server stops.
   const streamsByUser = new Map<string, number>();
   let streamsTotal = 0;
+  const streamEnders = new Set<(reason: string) => void>();
   const maxStreamsTotal = Number(process.env.MAX_FLEET_STREAMS ?? 500);
 
   // Alert evaluation after ingest is coalesced: at most one run per tenant
@@ -459,13 +469,16 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const maxConcurrentEvaluations = Math.max(1, Number(process.env.MAX_CONCURRENT_EVALUATIONS ?? 2));
   const evaluationQueued = new Set<string>();
   const evaluationRunning = new Set<string>();
+  const evaluationsInFlight = new Set<Promise<void>>();
+  let evaluationsStopped = false;
   function drainEvaluations(): void {
+    if (evaluationsStopped) return;
     for (const tenantId of evaluationQueued) {
       if (evaluationRunning.size >= maxConcurrentEvaluations) return;
       if (evaluationRunning.has(tenantId)) continue;
       evaluationQueued.delete(tenantId);
       evaluationRunning.add(tenantId);
-      evaluateTenant(db, tenantId)
+      const run: Promise<void> = evaluateTenant(db, tenantId)
         .then((result) => {
           // Deliver new or escalated incidents now rather than on the next tick.
           if (result.incidentsOpened + result.incidentsEscalated > 0) dispatcher?.kick();
@@ -476,8 +489,10 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         })
         .finally(() => {
           evaluationRunning.delete(tenantId);
+          evaluationsInFlight.delete(run);
           drainEvaluations();
         });
+      evaluationsInFlight.add(run);
     }
   }
   function scheduleEvaluation(tenantId: string): void {
@@ -1351,6 +1366,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       const cleanup = (): void => {
         if (closed) return;
         closed = true;
+        streamEnders.delete(end);
         if (timer) clearInterval(timer);
         if (expiry) clearTimeout(expiry);
         const remaining = (streamsByUser.get(user.id) ?? 1) - 1;
@@ -1378,6 +1394,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive'
       });
+      if (!closed) streamEnders.add(end);
       const push = async (): Promise<void> => {
         if (closed || inFlight) return; // never overlap slow snapshots
         inFlight = true;
@@ -2726,7 +2743,18 @@ export async function start(): Promise<void> {
   await redis.connect();
   dispatcher.start(Number(process.env.NOTIFY_DISPATCH_INTERVAL_MS) || 5000);
   scheduleLifecycleJobs();
-  app.listen(port, () => console.log(`Servitor API listening on ${port}`));
+  const server = app.listen(port, () => console.log(`Servitor API listening on ${port}`));
+  onShutdownSignal(() =>
+    shutdown({
+      server,
+      drainApp: app.get('drain') as () => Promise<void>,
+      drainDispatcher: () => dispatcher.drain(),
+      closeConnections: async () => {
+        await Promise.allSettled([redis.quit(), defaultPool.end()]);
+      },
+      flush: () => flushErrors()
+    })
+  );
 }
 
 /**

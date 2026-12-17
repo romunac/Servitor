@@ -789,6 +789,112 @@ test('security: SSE stream ends when membership is revoked and is capped per use
   for (const r of readers) await r.cancel();
 });
 
+test('shutdown ends live streams with an end event', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const fresh = createApp(pool, { jwtSecret: JWT_SECRET });
+  const freshServer = await new Promise<ReturnType<typeof fresh.listen>>((resolve) => {
+    const srv = fresh.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const address = freshServer.address();
+  assert.ok(address && typeof address === 'object');
+  try {
+    const open = await fetch(`http://127.0.0.1:${address.port}/v1/tenants/${tenantId}/fleet/stream`, {
+      headers: { authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(open.status, 200);
+    const reader = open.body!.getReader();
+    await reader.read(); // first snapshot
+    await (fresh.get('drain') as () => Promise<void>)();
+    let text = '';
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      text += new TextDecoder().decode(next.value);
+    }
+    assert.ok(text.includes('event: end'));
+    assert.ok(text.includes('server_shutdown'));
+  } finally {
+    await new Promise<void>((resolve) => freshServer.close(() => resolve()));
+  }
+});
+
+test('shutdown lets a request in flight finish, then closes everything in order', async () => {
+  const { createServer } = await import('node:http');
+  const { shutdown } = await import('./shutdown.js');
+  const srv = createServer((_req, res) => {
+    setTimeout(() => res.end('done'), 200);
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const address = srv.address();
+  assert.ok(address && typeof address === 'object');
+  const inFlight = fetch(`http://127.0.0.1:${address.port}/`).then((r) => r.text());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const order: string[] = [];
+  const clean = await shutdown(
+    {
+      server: srv,
+      drainApp: async () => void order.push('app'),
+      drainDispatcher: async () => void order.push('dispatcher'),
+      closeConnections: async () => void order.push('connections'),
+      flush: async () => void order.push('flush'),
+      log: () => undefined
+    },
+    2000
+  );
+  assert.equal(clean, true);
+  assert.equal(await inFlight, 'done');
+  assert.deepEqual(order.slice(-2), ['connections', 'flush']);
+  assert.equal(srv.listening, false);
+});
+
+test('shutdown gives up on a hung request after the timeout and reports it', async () => {
+  const { createServer } = await import('node:http');
+  const { shutdown } = await import('./shutdown.js');
+  const srv = createServer(() => undefined); // never answers
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const address = srv.address();
+  assert.ok(address && typeof address === 'object');
+  const hung = fetch(`http://127.0.0.1:${address.port}/`).catch((error: unknown) => error);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  let closedConnections = false;
+  const started = Date.now();
+  const clean = await shutdown(
+    {
+      server: srv,
+      drainApp: async () => undefined,
+      drainDispatcher: async () => undefined,
+      closeConnections: async () => void (closedConnections = true),
+      flush: async () => undefined,
+      log: () => undefined
+    },
+    300
+  );
+  assert.equal(clean, false);
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(closedConnections, true);
+  assert.ok((await hung) instanceof Error, 'the hung request is cut off');
+});
+
+test('the first shutdown signal stops cleanly, a second exits at once', async () => {
+  const { onShutdownSignal } = await import('./shutdown.js');
+  const exits: number[] = [];
+  let release: (clean: boolean) => void = () => undefined;
+  onShutdownSignal(
+    () => new Promise<boolean>((resolve) => (release = resolve)),
+    (code) => exits.push(code),
+    ['SIGUSR2']
+  );
+  process.emit('SIGUSR2', 'SIGUSR2');
+  assert.deepEqual(exits, []);
+  process.emit('SIGUSR2', 'SIGUSR2');
+  assert.deepEqual(exits, [1]);
+  release(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(exits, [1, 0]);
+  process.removeAllListeners('SIGUSR2');
+});
+
 test('security: telemetry rejects future-dated samples and inconsistent units', async () => {
   await resetDb();
   const { tenantId, adminToken } = await makeTenant();

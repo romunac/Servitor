@@ -586,6 +586,8 @@ export class Dispatcher {
   private running = false;
   private again = false;
   private timer: NodeJS.Timeout | null = null;
+  private current: Promise<void> | null = null;
+  private stopped = false;
 
   constructor(
     private readonly db: Db,
@@ -602,13 +604,13 @@ export class Dispatcher {
   }
 
   kick(): void {
-    if (!this.enabled) return;
+    if (!this.enabled || this.stopped) return;
     if (this.running) {
       this.again = true;
       return;
     }
     this.running = true;
-    void (async () => {
+    this.current = (async () => {
       try {
         do {
           this.again = false;
@@ -616,8 +618,8 @@ export class Dispatcher {
           do {
             r = await dispatchDue(this.db, this.transports, { ...this.options, now: new Date() });
             if (r.claimed > 0) console.log('notification_dispatch', JSON.stringify(r));
-          } while (r.claimed >= (this.options.batchSize ?? 25));
-        } while (this.again);
+          } while (!this.stopped && r.claimed >= (this.options.batchSize ?? 25));
+        } while (this.again && !this.stopped);
       } catch (error) {
         console.error('notification_dispatch_error', error instanceof Error ? error.message : String(error));
         reportError(error, 'notify');
@@ -637,5 +639,15 @@ export class Dispatcher {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+  }
+
+  /**
+   * Stops for good, letting the batch in progress finish so no recipient is
+   * left half sent. Intents not yet claimed stay pending for the next start.
+   */
+  async drain(): Promise<void> {
+    this.stop();
+    this.stopped = true;
+    await this.current;
   }
 }
