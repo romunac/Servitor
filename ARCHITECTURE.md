@@ -12,7 +12,6 @@ How the code fits together, for someone about to change it. The product view (go
 | Redis | | Only for readiness (`/ready`) today. |
 | Dashboard | `services/dashboard` (React, Vite) | Sign-in, live fleet view, host history charts, incidents. Talks to the API under `/v1`. |
 | Edge | `services/dashboard/Dockerfile`, `deploy/production/Caddyfile` | Caddy serves the dashboard, proxies `/v1` to the API and terminates TLS. |
-| Landing page | `services/web` | An early static page. Not deployed. |
 
 ## Telemetry, from sample to notification
 
