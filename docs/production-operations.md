@@ -45,7 +45,7 @@ docker compose -f deploy/production/compose.yaml --env-file deploy/production/.e
 Migrations are additive and idempotent (`IF NOT EXISTS`, `ON CONFLICT`). The one-shot `migrate` service runs them before the API starts, and the API does not start if they fail.
 
 1. Before an upgrade, take an on-demand backup or note the PITR timestamp. Then run the [restore drill](postgres-backup-restore.md) against the new migrations.
-2. Deploy the new image (`SERVITOR_API_IMAGE=<tag>`). `migrate` runs first, then the API.
+2. Deploy the new image (`SERVITOR_API_IMAGE=<tag>`). `migrate` runs first, then the API. On `SIGTERM` the old API stops taking connections, lets requests in flight and the notifier's current batch finish, ends dashboard streams with a `server_shutdown` event, and exits within 8 seconds (logged as `shutdown_started` and `shutdown_finished`). Keep Docker's stop grace period at 10 seconds or more.
 3. **Application rollback:** redeploy the previous image tag. Because migrations only add columns, tables and constraints, the previous version runs against the newer schema.
 4. **Schema rollback:** there are no down-migrations. If a migration itself must be undone, restore the pre-upgrade backup or PITR point into a new database, check it, and point `DATABASE_URL` at it. This loses writes made after the backup; record the decision and the gap.
 
