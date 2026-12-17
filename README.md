@@ -93,7 +93,6 @@ Secrets are never passed as command-line arguments, because any local user can r
 ## Repository map
 
 - [Web dashboard](services/dashboard/README.md): React app for sign-in, the live fleet, host history, incidents and alert policies, served by the production edge.
-- [Early landing page](services/web/README.md): a static page from the first prototype. It is not deployed and parts of it are out of date.
 - [Product and architecture blueprint](docs/SERVITOR_PRODUCT_ARCHITECTURE_BLUEPRINT.md)
 - [Linux host preparation guide](Servitor_Linux_Host_Guide.md)
 - [Agent entry point](agent/cmd/servitor-agent/main.go) and [Linux collectors](agent/internal/collect/collect_linux.go)

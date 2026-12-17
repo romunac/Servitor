@@ -1,6 +1,6 @@
 # Error tracking (Sentry)
 
-The API reports errors, a sample of request traces, and `console.warn` / `console.error` logs to Sentry. It sends nothing unless a DSN is configured, so tests, CI and local runs are unaffected. The agent and the website do not use Sentry.
+The API reports errors, a sample of request traces, and `console.warn` / `console.error` logs to Sentry. It sends nothing unless a DSN is configured, so tests, CI and local runs are unaffected. The agent and the dashboard do not use Sentry.
 
 ## What is reported
 
