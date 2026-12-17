@@ -61,6 +61,18 @@ export interface DispatchOptions {
   appBaseUrl?: string | null;
 }
 
+/**
+ * Dispatch settings from the environment, shared by the API's background
+ * dispatcher and `npm run jobs -- dispatch`, so both retry the same way.
+ */
+export function dispatchOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): DispatchOptions {
+  return {
+    appBaseUrl: env.APP_BASE_URL || null,
+    maxAttempts: Number(env.NOTIFY_MAX_ATTEMPTS) || undefined,
+    baseBackoffMs: Number(env.NOTIFY_BASE_BACKOFF_MS) || undefined
+  };
+}
+
 export interface DispatchResult {
   claimed: number;
   sent: number;

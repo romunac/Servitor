@@ -37,7 +37,7 @@ import {
   STALE_AFTER_MS,
   type HealthState
 } from './evaluate.js';
-import { Dispatcher, transportsFromEnv } from './notify.js';
+import { Dispatcher, dispatchOptionsFromEnv, transportsFromEnv } from './notify.js';
 import {
   LIFECYCLE_LOCK_KEY,
   effectiveRetention,
@@ -2593,11 +2593,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
 export async function start(): Promise<void> {
   const { transports, problems } = transportsFromEnv();
   for (const problem of problems) console.warn('notification_config', problem);
-  const dispatcher = new Dispatcher(defaultPool, transports, {
-    appBaseUrl: process.env.APP_BASE_URL || null,
-    maxAttempts: Number(process.env.NOTIFY_MAX_ATTEMPTS) || undefined,
-    baseBackoffMs: Number(process.env.NOTIFY_BASE_BACKOFF_MS) || undefined
-  });
+  const dispatcher = new Dispatcher(defaultPool, transports, dispatchOptionsFromEnv());
   console.log('notification_channels', JSON.stringify(dispatcher.channels));
   const app = createApp(defaultPool, { dispatcher });
   const redis = app.get('redis') as ReturnType<typeof createClient>;
