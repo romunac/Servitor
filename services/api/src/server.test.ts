@@ -280,6 +280,49 @@ test('enrollment happy path, replay, expiry, wrong host, and telemetry auth', as
   assert.equal(expired.json.error, 'enrollment_expired');
 });
 
+test('a host is named by its agent at enrollment, and an admin can rename it', async () => {
+  await resetDb();
+  const admin = await req('POST', '/v1/auth/register', { email: 'admin@example.com', password: 'password-one', tenantName: 'Acme' });
+  const adminToken = admin.json.accessToken as string;
+  const tenantId = admin.json.tenantId as string;
+  const enrol = async (hostId: string, hostname: unknown) => {
+    const enrollment = await req('POST', '/v1/admin/enrollments', { tenantId, hostId }, adminToken);
+    return req('POST', '/v1/agents/enroll', { enrollmentToken: enrollment.json.enrollmentToken, hostId, hostname });
+  };
+  const hostName = async (hostId: string) => (await pool.query('SELECT name FROM hosts WHERE id = $1', [hostId])).rows[0]?.name;
+
+  const named = randomUUID();
+  assert.equal((await enrol(named, '  rack-7.example  ')).status, 201);
+  assert.equal(await hostName(named), 'rack-7.example');
+
+  // An unusable hostname never blocks enrollment; the host stays unnamed.
+  for (const bad of ['line\nbreak', 'x'.repeat(101), 42, '']) {
+    const hostId = randomUUID();
+    assert.equal((await enrol(hostId, bad)).status, 201);
+    assert.equal(await hostName(hostId), null);
+  }
+
+  // An admin renames it; re-enrolling does not undo the admin's name.
+  const renamed = await req('PATCH', `/v1/tenants/${tenantId}/hosts/${named}`, { name: 'Billing DB' }, adminToken);
+  assert.equal(renamed.status, 200);
+  assert.deepEqual(renamed.json, { id: named, name: 'Billing DB' });
+  assert.equal((await enrol(named, 'rack-7.example')).status, 201);
+  assert.equal(await hostName(named), 'Billing DB');
+  const audit = await pool.query(`SELECT details FROM audit_events WHERE action = 'host_renamed' AND subject_id = $1`, [named]);
+  assert.deepEqual(audit.rows[0].details, { from: 'rack-7.example', to: 'Billing DB' });
+
+  // Bad names, unknown hosts, other roles and other tenants are refused.
+  assert.equal((await req('PATCH', `/v1/tenants/${tenantId}/hosts/${named}`, { name: 'a\u0007b' }, adminToken)).status, 400);
+  assert.equal((await req('PATCH', `/v1/tenants/${tenantId}/hosts/${named}`, { name: 'ok', extra: 1 }, adminToken)).status, 400);
+  assert.equal((await req('PATCH', `/v1/tenants/${tenantId}/hosts/${randomUUID()}`, { name: 'ok' }, adminToken)).status, 404);
+  const analyst = await req('POST', '/v1/admin/users', { tenantId, email: 'analyst@example.com', password: 'password-two', role: 'analyst' }, adminToken);
+  assert.equal(analyst.status, 201);
+  const analystLogin = await req('POST', '/v1/auth/login', { email: 'analyst@example.com', password: 'password-two' });
+  assert.equal((await req('PATCH', `/v1/tenants/${tenantId}/hosts/${named}`, { name: 'x' }, analystLogin.json.accessToken as string)).status, 403);
+  const other = (await pool.query(`INSERT INTO tenants (name) VALUES ('Other') RETURNING id`)).rows[0].id as string;
+  assert.equal((await req('PATCH', `/v1/tenants/${other}/hosts/${named}`, { name: 'x' }, adminToken)).status, 403);
+});
+
 test('telemetry stores every sample of a batch once, and a duplicate batch adds none', async () => {
   await resetDb();
   const admin = await req('POST', '/v1/auth/register', {

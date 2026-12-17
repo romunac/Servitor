@@ -182,10 +182,22 @@ const enrollmentCreateSchema = z.object({
   tenantId: tenantIdSchema,
   hostId: uuidSchema
 });
+// A host's display name, from the agent's hostname or set by an admin. It
+// is shown in the dashboard, CSV exports and alert emails, so control
+// characters (line breaks included) are refused.
+const hostNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .refine((v) => !/[\u0000-\u001f\u007f]/.test(v), 'host name must not contain control characters');
 const enrollSchema = z.object({
   enrollmentToken: z.string().min(1).max(512),
   hostId: uuidSchema,
-  agentVersion: z.string().min(1).max(40).optional()
+  agentVersion: z.string().min(1).max(40).optional(),
+  // Optional, and ignored when unusable: an odd hostname must not stop an
+  // agent from enrolling.
+  hostname: z.unknown().optional()
 });
 const tenantBodySchema = z.object({ tenantId: tenantIdSchema });
 const createUserSchema = z.object({
@@ -1028,6 +1040,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         return;
       }
       const { enrollmentToken, hostId, agentVersion } = parsed.data;
+      const reportedName = hostNameSchema.safeParse(parsed.data.hostname);
       const client = await db.connect();
       try {
         await client.query('BEGIN');
@@ -1096,13 +1109,16 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
           return;
         }
         await setTenant(client, tenantId);
+        // The agent's hostname names a host that has no name yet; a name
+        // an admin chose is never replaced.
         const host = await client.query(
-          `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at)
-           VALUES ($1, $2, $3, now())
-           ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now()
+          `INSERT INTO hosts (id, tenant_id, agent_version, last_seen_at, name)
+           VALUES ($1, $2, $3, now(), $4)
+           ON CONFLICT (id) DO UPDATE SET agent_version = EXCLUDED.agent_version, last_seen_at = now(),
+             name = COALESCE(hosts.name, EXCLUDED.name)
            WHERE hosts.tenant_id = EXCLUDED.tenant_id
            RETURNING id`,
-          [hostId, tenantId, agentVersion ?? 'unknown']
+          [hostId, tenantId, agentVersion ?? 'unknown', reportedName.success ? reportedName.data : null]
         );
         if (host.rowCount !== 1) {
           await client.query('ROLLBACK');
@@ -1473,6 +1489,53 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         );
         await client.query('COMMIT');
         res.json({ host, history: history.rows });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  // Rename a host. Admins only: the name appears in every alert.
+  app.patch(
+    '/v1/tenants/:tenantId/hosts/:hostId',
+    asyncHandler(async (req, res) => {
+      const tenantId = tenantParam(req, res);
+      if (!tenantId) return;
+      const hostId = uuidSchema.safeParse(req.params.hostId);
+      const body = z.object({ name: hostNameSchema }).strict().safeParse(req.body);
+      if (!hostId.success || !body.success) {
+        res.status(400).json({ error: 'invalid_payload' });
+        return;
+      }
+      const user = await requireTenant(req, res, tenantId, 'tenant_admin');
+      if (!user) return;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await setTenant(client, tenantId);
+        const before = await client.query('SELECT name FROM hosts WHERE id = $1 AND tenant_id = $2 FOR UPDATE', [
+          hostId.data,
+          tenantId
+        ]);
+        if (!before.rowCount) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'host_not_found' });
+          return;
+        }
+        await client.query('UPDATE hosts SET name = $3 WHERE id = $1 AND tenant_id = $2', [hostId.data, tenantId, body.data.name]);
+        await audit(client, {
+          tenantId,
+          actorId: user.id,
+          action: 'host_renamed',
+          subjectType: 'host',
+          subjectId: hostId.data,
+          details: { from: before.rows[0].name ?? null, to: body.data.name }
+        });
+        await client.query('COMMIT');
+        res.json({ id: hostId.data, name: body.data.name });
       } catch (error) {
         await client.query('ROLLBACK').catch(() => undefined);
         throw error;

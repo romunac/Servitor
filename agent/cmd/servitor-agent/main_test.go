@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -113,6 +114,26 @@ func TestResolveCredentialPriority(t *testing.T) {
 	// With nothing at all, resolution fails.
 	if _, err := resolveCredential(server.URL, "", filepath.Join(dir, "missing"), "", "host-1", client); err == nil {
 		t.Fatal("resolveCredential with no credential source should fail")
+	}
+}
+
+func TestEnrollSendsTheHostname(t *testing.T) {
+	want, err := os.Hostname()
+	if err != nil || want == "" {
+		t.Skip("no hostname on this machine")
+	}
+	var got map[string]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"credential":"c"}`))
+	}))
+	defer server.Close()
+	if _, err := enroll(server.URL, "token", "host-1", &http.Client{Timeout: 2 * time.Second}); err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	if got["hostname"] != want || got["hostId"] != "host-1" || got["enrollmentToken"] != "token" || got["agentVersion"] != version {
+		t.Fatalf("enroll body = %v, want hostname %q", got, want)
 	}
 }
 

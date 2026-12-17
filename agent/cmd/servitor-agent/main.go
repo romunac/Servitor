@@ -306,7 +306,13 @@ func errorCode(body []byte) string {
 // enroll exchanges a single-use enrollment token for a per-agent
 // credential, which the server returns once only.
 func enroll(api, enrollToken, hostID string, client *http.Client) (string, error) {
-	payload, err := json.Marshal(map[string]string{"enrollmentToken": enrollToken, "hostId": hostID})
+	request := map[string]string{"enrollmentToken": enrollToken, "hostId": hostID, "agentVersion": version}
+	// The hostname names the host in the dashboard and in alerts until an
+	// admin renames it. Enrollment does not depend on it.
+	if name, err := os.Hostname(); err == nil && name != "" {
+		request["hostname"] = name
+	}
+	payload, err := json.Marshal(request)
 	if err != nil {
 		return "", err
 	}
