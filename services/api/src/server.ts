@@ -2317,14 +2317,25 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
       try {
         await client.query('BEGIN');
         await setTenant(client, tenantId);
+        // Only before the grace period ends: once a request is due the
+        // deletion job may already be purging, and a cancel it cannot see
+        // would be answered 200 while the data is deleted anyway.
         const cancelled = await client.query(
-          `UPDATE tenant_deletion_requests SET status = 'cancelled' WHERE tenant_id = $1 AND status = 'pending' RETURNING id`,
+          `UPDATE tenant_deletion_requests SET status = 'cancelled'
+           WHERE tenant_id = $1 AND status = 'pending' AND execute_after > now() RETURNING id`,
           [tenantId]
         );
         if (cancelled.rowCount) {
           await audit(client, { tenantId, actorId: admin.id, action: 'tenant_deletion_cancelled', subjectType: 'tenant', subjectId: tenantId });
         }
+        const due = cancelled.rowCount
+          ? null
+          : await client.query(`SELECT 1 FROM tenant_deletion_requests WHERE tenant_id = $1 AND status = 'pending'`, [tenantId]);
         await client.query('COMMIT');
+        if (due?.rowCount) {
+          res.status(409).json({ error: 'deletion_in_progress' });
+          return;
+        }
         if (!cancelled.rowCount) {
           res.status(404).json({ error: 'not_found' });
           return;

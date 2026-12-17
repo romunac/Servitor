@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import pg from 'pg';
-import { purgeTenant, runDueTenantDeletions, runRetention, runRetentionForAllTenants, type RetentionDefaults } from './lifecycle.js';
+import { PURGE_STEPS, purgeTenant, runDueTenantDeletions, runRetention, runRetentionForAllTenants, type RetentionDefaults } from './lifecycle.js';
 import { createApp } from './server.js';
 import { DATABASE_URL, JWT_SECRET, addUser, applyMigrations, makeHost, makeIncidentWithIntents, makeTenant, request, resetDb } from './testkit.js';
 
@@ -220,6 +220,34 @@ test('tenant purge removes every row of one tenant; shared users and other tenan
   assert.ok(Object.values(again.counts).every((n) => n === 0));
 });
 
+test('purge removes agent access before telemetry, so reporting agents cannot block it', () => {
+  const order = PURGE_STEPS.map((step) => step.name);
+  for (const access of ['agent_credentials', 'enrollment_tokens']) {
+    assert.ok(order.indexOf(access) < order.indexOf('metric_samples'), `${access} before metric_samples`);
+  }
+});
+
+test('a purge that fails while removing users keeps the memberships, and a re-run removes the users', async () => {
+  const a = await makeTenant(pool, 'A');
+  await seed(a.tenantId, a.adminId);
+  await pool.query(`CREATE OR REPLACE FUNCTION test_block_user_delete() RETURNS trigger AS $$
+    BEGIN RAISE EXCEPTION 'simulated failure'; END $$ LANGUAGE plpgsql`);
+  await pool.query('CREATE TRIGGER test_block_user_delete BEFORE DELETE ON users FOR EACH ROW EXECUTE FUNCTION test_block_user_delete()');
+  try {
+    await assert.rejects(purgeTenant(pool, a.tenantId, { dryRun: false }), /simulated failure/);
+  } finally {
+    await pool.query('DROP TRIGGER test_block_user_delete ON users');
+    await pool.query('DROP FUNCTION test_block_user_delete()');
+  }
+  const members = await pool.query('SELECT count(*)::int AS n FROM tenant_memberships WHERE tenant_id = $1', [a.tenantId]);
+  assert.ok(members.rows[0].n > 0, 'memberships are rolled back with the failed users step');
+
+  const rerun = await purgeTenant(pool, a.tenantId, { dryRun: false });
+  assert.ok(rerun.counts.users > 0);
+  const left = await pool.query('SELECT count(*)::int AS n FROM users WHERE id = ANY($1::uuid[])', [[a.adminId, a.analystId, a.readOnlyId]]);
+  assert.equal(left.rows[0].n, 0, 'the re-run removes the users the first run could not');
+});
+
 test('deletion requests: confirmation, grace period, cancel, and execution of due requests only', async () => {
   const a = await makeTenant(pool, 'A');
   const b = await makeTenant(pool, 'B');
@@ -253,6 +281,15 @@ test('deletion requests: confirmation, grace period, cancel, and execution of du
     assert.equal((await snapshot(b.tenantId)).hosts, 1);
     const statuses = (await pool.query('SELECT status FROM tenant_deletion_requests WHERE tenant_id = $1 ORDER BY requested_at', [a.tenantId])).rows.map((r) => r.status);
     assert.deepEqual(statuses, ['cancelled', 'completed']);
+
+    // Once a request is due it can no longer be cancelled: the job may be purging.
+    const bPath = `/v1/tenants/${b.tenantId}/deletion-request`;
+    assert.equal((await request(baseUrl, 'POST', bPath, { confirmTenantId: b.tenantId }, b.adminToken)).status, 201);
+    await pool.query(`UPDATE tenant_deletion_requests SET execute_after = now() - interval '1 minute' WHERE tenant_id = $1`, [b.tenantId]);
+    const late = await request(baseUrl, 'DELETE', bPath, undefined, b.adminToken);
+    assert.equal(late.status, 409);
+    assert.equal(late.json.error, 'deletion_in_progress');
+    await pool.query(`UPDATE tenant_deletion_requests SET status = 'cancelled' WHERE tenant_id = $1`, [b.tenantId]);
 
     // Retention policy endpoints and metrics.
     const put = await request(baseUrl, 'PUT', `/v1/tenants/${b.tenantId}/retention`, { telemetryDays: 14 }, b.adminToken);
