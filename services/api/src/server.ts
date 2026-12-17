@@ -2669,9 +2669,30 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
     next();
   }
 
+  // Per-agent limit on telemetry batches, so one misbehaving or stolen
+  // credential cannot flood the database. Keyed by the credential's hash
+  // (agents often share one address behind NAT). A normal agent sends 12 a
+  // minute; one draining its spool after an outage gets 429, keeps the rest
+  // spooled and sends it over the following minutes. Counted per API
+  // instance, like the other rate limits.
+  const telemetryPerMinute = Number(process.env.TELEMETRY_RATE_LIMIT_PER_MINUTE ?? 600);
+  if (!Number.isInteger(telemetryPerMinute) || telemetryPerMinute < 1) {
+    throw new Error('TELEMETRY_RATE_LIMIT_PER_MINUTE must be a whole number of at least 1');
+  }
+  const telemetryLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: telemetryPerMinute,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req) => !parseBearer(req),
+    keyGenerator: (req) => `telemetry:${sha256Hex(parseBearer(req) ?? '')}`,
+    message: { error: 'too_many_requests' }
+  });
+
   app.post(
     '/v1/telemetry',
     trackTelemetry,
+    telemetryLimiter,
     asyncHandler(async (req, res) => {
       // A request without a bearer is refused before its body is validated
       // or a database connection is taken.

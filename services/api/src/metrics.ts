@@ -80,7 +80,7 @@ export class Histogram {
 }
 
 /** How a POST /v1/telemetry request ended. */
-export const TELEMETRY_RESULTS = ['accepted', 'duplicate', 'invalid', 'unauthorized', 'forbidden', 'error'] as const;
+export const TELEMETRY_RESULTS = ['accepted', 'duplicate', 'invalid', 'unauthorized', 'forbidden', 'rate_limited', 'error'] as const;
 export type TelemetryResult = (typeof TELEMETRY_RESULTS)[number];
 
 /** The result label for a finished telemetry response. */
@@ -88,6 +88,7 @@ export function telemetryResult(status: number, duplicate: boolean): TelemetryRe
   if (status === 202) return duplicate ? 'duplicate' : 'accepted';
   if (status === 401) return 'unauthorized';
   if (status === 403) return 'forbidden';
+  if (status === 429) return 'rate_limited';
   if (status >= 400 && status < 500) return 'invalid';
   return 'error';
 }

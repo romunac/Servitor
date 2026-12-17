@@ -1141,6 +1141,55 @@ test('security: an admin cannot attach an existing account from another tenant',
   assert.equal(update.status, 201);
 });
 
+test('security: telemetry is rate-limited per agent credential, not per address', async () => {
+  await resetDb();
+  const { tenantId, adminToken } = await makeTenant();
+  const previous = process.env.TELEMETRY_RATE_LIMIT_PER_MINUTE;
+  process.env.TELEMETRY_RATE_LIMIT_PER_MINUTE = '3';
+  const fresh = createApp(pool, { jwtSecret: JWT_SECRET });
+  if (previous === undefined) delete process.env.TELEMETRY_RATE_LIMIT_PER_MINUTE;
+  else process.env.TELEMETRY_RATE_LIMIT_PER_MINUTE = previous;
+  const freshServer = await new Promise<ReturnType<typeof fresh.listen>>((resolve) => {
+    const srv = fresh.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const address = freshServer.address();
+  assert.ok(address && typeof address === 'object');
+  const enrol = async () => {
+    const hostId = randomUUID();
+    const enrollment = await req('POST', '/v1/admin/enrollments', { tenantId, hostId }, adminToken);
+    const enrolled = await req('POST', '/v1/agents/enroll', { enrollmentToken: enrollment.json.enrollmentToken, hostId });
+    return { hostId, credential: enrolled.json.credential as string };
+  };
+  const send = async (agent: { hostId: string; credential: string }) => {
+    const res = await fetch(`http://127.0.0.1:${address.port}/v1/telemetry`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${agent.credential}` },
+      body: JSON.stringify({
+        hostId: agent.hostId,
+        agentVersion: '0.1.0',
+        sequence: 1,
+        batchId: randomUUID(),
+        metrics: [{ name: 'cpu_percent', value: 5, unit: 'percent', observedAt: new Date().toISOString() }]
+      })
+    });
+    await res.text();
+    return res.status;
+  };
+  try {
+    const first = await enrol();
+    const second = await enrol();
+    assert.deepEqual([await send(first), await send(first), await send(first), await send(first)], [202, 202, 202, 429]);
+    // Same address, other credential: its own budget.
+    assert.equal(await send(second), 202);
+    // Requests without a bearer are refused as before and use no budget.
+    const anonymous = await fetch(`http://127.0.0.1:${address.port}/v1/telemetry`, { method: 'POST' });
+    assert.equal(anonymous.status, 401);
+    await anonymous.text();
+  } finally {
+    await new Promise<void>((resolve) => freshServer.close(() => resolve()));
+  }
+});
+
 test('security: active refresh tokens per user are bounded', async () => {
   await resetDb();
   const { adminId } = await makeTenant();
