@@ -82,6 +82,9 @@ func parseCPULine(line string) (total, idle uint64, err error) {
 		if e != nil {
 			return 0, 0, e
 		}
+		if total+n < total { // a counter sum that wraps cannot be real
+			return 0, 0, os.ErrInvalid
+		}
 		total += n
 		if i == 3 || i == 4 { // idle, iowait
 			idle += n
