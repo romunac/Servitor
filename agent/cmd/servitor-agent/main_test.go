@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -198,5 +199,66 @@ func TestReadSecretFromFileAndEnv(t *testing.T) {
 	}
 	if _, ok := os.LookupEnv("SERVITOR_TEST_SECRET"); ok {
 		t.Fatal("readSecret should clear the environment variable after reading it")
+	}
+}
+
+func TestEnrollReportsTheAPIErrorCode(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"enrollment_expired"}`))
+	}))
+	defer server.Close()
+	client := &http.Client{Timeout: 2 * time.Second}
+	_, err := enroll(server.URL, "old-token", "host-1", client)
+	if err == nil || !strings.Contains(err.Error(), "enrollment_expired") {
+		t.Fatalf("enroll error = %v, want it to name enrollment_expired", err)
+	}
+}
+
+func TestErrorCodeIgnoresAnythingButAnAPICode(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"error":"enrollment_already_used"}`:         "enrollment_already_used",
+		`{"error":"Bearer abc.def secret value"}`:     "",
+		`{"error":"` + strings.Repeat("a", 65) + `"}`: "",
+		`<html>Bad gateway</html>`:                    "",
+		``:                                            "",
+	} {
+		if got := errorCode([]byte(body)); got != want {
+			t.Fatalf("errorCode(%q) = %q, want %q", body, got, want)
+		}
+	}
+}
+
+func TestResolveCredentialKeepsStoredCredentialWhenTokenIsSpent(t *testing.T) {
+	code := "enrollment_already_used"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"` + code + `"}`))
+	}))
+	defer server.Close()
+	client := &http.Client{Timeout: 2 * time.Second}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cred")
+
+	// Nothing stored yet: the refusal is reported.
+	if _, err := resolveCredential(server.URL, "used-token", path, "", "host-1", client); err == nil {
+		t.Fatal("a spent token with no stored credential should fail")
+	}
+
+	// After an earlier enrollment, a restart with the same token keeps going.
+	if err := saveCredential(path, "stored-credential"); err != nil {
+		t.Fatalf("saveCredential: %v", err)
+	}
+	got, err := resolveCredential(server.URL, "used-token", path, "", "host-1", client)
+	if err != nil || got != "stored-credential" {
+		t.Fatalf("credential = %q, err = %v, want the stored one", got, err)
+	}
+
+	// A token for another host is still an error, stored credential or not.
+	code = "enrollment_host_mismatch"
+	if _, err := resolveCredential(server.URL, "other-token", path, "", "host-1", client); err == nil {
+		t.Fatal("a host mismatch should fail even with a stored credential")
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -233,13 +234,25 @@ func readSecret(path, envName string) (string, error) {
 func resolveCredential(api, enrollToken, credentialFile, token, hostID string, client *http.Client) (string, error) {
 	if enrollToken != "" {
 		credential, err := enroll(api, enrollToken, hostID, client)
-		if err != nil {
+		if err == nil {
+			if err := saveCredential(credentialFile, credential); err != nil {
+				return "", err
+			}
+			return credential, nil
+		}
+		// A restart with the same one-time token still in the environment
+		// must not stop an agent that already enrolled: keep the credential
+		// it stored then. Any other failure is reported as it is.
+		var spent *enrollmentError
+		if !errors.As(err, &spent) || !spent.tokenSpent() {
 			return "", err
 		}
-		if err := saveCredential(credentialFile, credential); err != nil {
+		stored, loadErr := loadCredential(credentialFile)
+		if loadErr != nil || stored == "" {
 			return "", err
 		}
-		return credential, nil
+		log.Printf("%v; using the credential already stored in %s (remove the enrollment token from the environment)", err, credentialFile)
+		return stored, nil
 	}
 	stored, err := loadCredential(credentialFile)
 	if err == nil && stored != "" {
@@ -252,6 +265,42 @@ func resolveCredential(api, enrollToken, credentialFile, token, hostID string, c
 		return token, nil
 	}
 	return "", fmt.Errorf("provide an enrollment token ($%s or --enroll-token-file), a credential file at %s, or a development token ($%s or --token-file)", envEnrollToken, credentialFile, envAgentToken)
+}
+
+// enrollmentError is a refused enrollment. code is the API's error code
+// (such as enrollment_expired) when the response carried one.
+type enrollmentError struct {
+	status string
+	code   string
+}
+
+func (e *enrollmentError) Error() string {
+	if e.code == "" {
+		return "enrollment failed: " + e.status
+	}
+	return fmt.Sprintf("enrollment failed: %s (%s)", e.status, e.code)
+}
+
+// tokenSpent reports whether the token was valid once but can no longer be
+// used, which is what a restart with an old token looks like.
+func (e *enrollmentError) tokenSpent() bool {
+	return e.code == "enrollment_already_used" || e.code == "enrollment_expired"
+}
+
+// errorCodePattern limits what is copied from a response into a log line to
+// the API's own short snake_case codes.
+var errorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+// errorCode returns the "error" field of an API error body, or "" when the
+// body has none or it does not look like an API error code.
+func errorCode(body []byte) string {
+	var parsed struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &parsed) != nil || !errorCodePattern.MatchString(parsed.Error) {
+		return ""
+	}
+	return parsed.Error
 }
 
 // enroll exchanges a single-use enrollment token for a per-agent
@@ -271,12 +320,12 @@ func enroll(api, enrollToken, hostID string, client *http.Client) (string, error
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseDrain))
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("enrollment failed: %s", resp.Status)
+		return "", &enrollmentError{status: resp.Status, code: errorCode(body)}
 	}
 	var result struct {
 		Credential string `json:"credential"`
