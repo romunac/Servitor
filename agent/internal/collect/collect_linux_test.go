@@ -5,7 +5,9 @@ package collect
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func fakeRoot(t *testing.T, files map[string]string) {
@@ -70,6 +72,33 @@ func TestMemoryPercent(t *testing.T) {
 	}
 	if got != 75 {
 		t.Fatalf("memory = %v, want 75", got)
+	}
+}
+
+func TestMemoryPercentWithoutMemAvailable(t *testing.T) {
+	fakeRoot(t, map[string]string{
+		"proc/meminfo": "MemTotal:       1000 kB\nMemFree:         100 kB\nBuffers:          50 kB\nCached:          150 kB\n",
+	})
+	got, err := memoryPercent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 70 {
+		t.Fatalf("memory = %v, want 70 (free + buffers + cached counted as available)", got)
+	}
+}
+
+func TestLimitCutsAtACharacterBoundary(t *testing.T) {
+	long := strings.Repeat("a", 99) + "é" + "tail" // "é" is two bytes, at bytes 99-100
+	got := limit(long)
+	if !utf8.ValidString(got) {
+		t.Fatalf("limit returned invalid UTF-8: %q", got)
+	}
+	if got != strings.Repeat("a", 99) {
+		t.Fatalf("limit = %q, want the 99 a's before the split character", got)
+	}
+	if limit("short") != "short" {
+		t.Fatal("a short source must be kept as it is")
 	}
 }
 
