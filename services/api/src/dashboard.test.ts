@@ -337,12 +337,22 @@ test('policy validation, versioning, and role/tenant enforcement', async () => {
   const versions = await pool.query('SELECT version FROM alert_policy_versions WHERE policy_id = $1 ORDER BY version', [policyId]);
   assert.deepEqual(versions.rows.map((r) => r.version), [1, 2]);
 
+  // A PATCH changes only the fields it names; the rest keep their values.
+  const tuned = await makePolicy(tenantId, adminToken, { sustainedSeconds: 300, hysteresis: 2, enabled: false });
+  const partial = await req('PATCH', `/v1/tenants/${tenantId}/policies/${tuned}`, { warningThreshold: 65 }, adminToken);
+  assert.equal(partial.status, 200);
+  const kept = partial.json.policy as { sustainedSeconds: number; hysteresis: number; enabled: boolean; warningThreshold: number };
+  assert.equal(Number(kept.warningThreshold), 65);
+  assert.equal(Number(kept.sustainedSeconds), 300);
+  assert.equal(Number(kept.hysteresis), 2);
+  assert.equal(kept.enabled, false);
+
   // Analysts may read policies but not change them.
   const analystPatch = await req('PATCH', `/v1/tenants/${tenantId}/policies/${policyId}`, { warningThreshold: 60 }, userToken);
   assert.equal(analystPatch.status, 403);
   const listed = await req('GET', `/v1/tenants/${tenantId}/policies`, undefined, userToken);
   assert.equal(listed.status, 200);
-  assert.equal((listed.json.policies as unknown[]).length, 1);
+  assert.equal((listed.json.policies as unknown[]).length, 2);
 });
 
 test('evaluation opens, dedups, escalates, de-escalates, and recovers with hysteresis', async () => {

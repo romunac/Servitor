@@ -187,16 +187,24 @@ const createUserSchema = z.object({
 
 // --- Issue #8: dashboard / incident workflow ---
 
-const policySchema = z.object({
+const policyFields = {
   name: z.string().min(1).max(200),
   metric: z.enum(['temperature_c', 'cpu_percent', 'memory_percent']),
   warningThreshold: z.number().finite(),
   criticalThreshold: z.number().finite(),
-  sustainedSeconds: z.number().int().min(0).max(86400).default(0),
-  hysteresis: z.number().finite().min(0).default(0),
-  enabled: z.boolean().default(true)
+  sustainedSeconds: z.number().int().min(0).max(86400),
+  hysteresis: z.number().finite().min(0),
+  enabled: z.boolean()
+};
+const policySchema = z.object({
+  ...policyFields,
+  sustainedSeconds: policyFields.sustainedSeconds.default(0),
+  hysteresis: policyFields.hysteresis.default(0),
+  enabled: policyFields.enabled.default(true)
 });
-const policyPatchSchema = policySchema.partial();
+// Built from the fields without defaults: zod fills a .default() even inside
+// .partial(), which would silently reset fields a PATCH did not name.
+const policyPatchSchema = z.object(policyFields).partial();
 const assignSchema = z.object({ userId: uuidSchema });
 const noteSchema = z.object({ body: z.string().min(1).max(4000) });
 const severitySchema = z.object({ severity: z.enum(['warning', 'critical']) });
