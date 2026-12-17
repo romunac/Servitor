@@ -176,3 +176,29 @@ func TestNoSensorsIsReportedAsEmptyNotZero(t *testing.T) {
 		t.Fatalf("temperatures() = %+v; a missing sensor must not become a reading", m)
 	}
 }
+
+func TestCPUPercentCoversTheWholeIntervalBetweenReads(t *testing.T) {
+	fakeRoot(t, map[string]string{"proc/stat": "cpu  100 0 100 800 0 0 0 0 0 0\n"})
+	lastCPU = cpuSample{}
+	t.Cleanup(func() { lastCPU = cpuSample{} })
+	if _, err := cpuPercent(); err == nil {
+		t.Fatal("first read with unchanged counters should report no elapsed time")
+	}
+
+	// Between two reads, 400 jiffies passed and 300 of them were busy.
+	lastCPU = cpuSample{total: 1000, idle: 800, ok: true}
+	path := filepath.Join(root, "proc/stat")
+	if err := os.WriteFile(path, []byte("cpu  300 0 200 900 0 0 0 0 0 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cpuPercent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 75 {
+		t.Fatalf("busy = %v, want 75 over the whole interval", got)
+	}
+	if lastCPU.total != 1400 || lastCPU.idle != 900 {
+		t.Fatalf("lastCPU = %+v, want the new reading kept for the next sample", lastCPU)
+	}
+}
