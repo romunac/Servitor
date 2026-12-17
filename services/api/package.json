@@ -18,8 +18,8 @@
     "@sentry/node": "^11.27.0",
     "dotenv": "^18.0.10",
     "express": "^5.1.0",
-    "express-rate-limit": "^8.7.5",
-    "nodemailer": "^10.6.6",
+    "express-rate-limit": "^8.7.6",
+    "nodemailer": "^10.6.7",
     "pg": "^8.13.1",
     "redis": "^6.4.0",
     "web-push": "^4.0.0",
@@ -27,13 +27,13 @@
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.11.10",
     "@types/smtp-server": "^3.5.13",
     "@types/web-push": "^3.6.4",
-    "smtp-server": "^3.21.11",
-    "tsx": "^4.19.2",
+    "smtp-server": "^3.21.12",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2"
   }
 }
