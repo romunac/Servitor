@@ -131,7 +131,7 @@ func TestEnrollSendsTheHostname(t *testing.T) {
 	if _, err := enroll(server.URL, "token", "host-1", &http.Client{Timeout: 2 * time.Second}); err != nil {
 		t.Fatalf("enroll: %v", err)
 	}
-	if got["hostname"] != want || got["hostId"] != "host-1" || got["enrollmentToken"] != "token" {
+	if got["hostname"] != want || got["hostId"] != "host-1" || got["enrollmentToken"] != "token" || got["agentVersion"] != version {
 		t.Fatalf("enroll body = %v, want hostname %q", got, want)
 	}
 }
