@@ -191,6 +191,10 @@ test('enrollment happy path, replay, expiry, wrong host, and telemetry auth', as
     hostId: randomUUID()
   });
   assert.equal(wrongHost.status, 403);
+  const mismatchAudit = await pool.query(
+    `SELECT details->>'hostId' AS "hostId" FROM audit_events WHERE action = 'enrollment_host_mismatch'`
+  );
+  assert.equal(mismatchAudit.rowCount, 1, 'the rejected attempt is kept in the audit log');
 
   const enrolled = await req('POST', '/v1/agents/enroll', { enrollmentToken, hostId });
   assert.equal(enrolled.status, 201);
@@ -344,6 +348,25 @@ test('every response carries a request id; a safe client id is echoed, others re
   const generated = await fetch(`${baseUrl}/v1/telemetry`, { method: 'POST' });
   assert.equal(generated.status, 401);
   assert.match(generated.headers.get('x-request-id') ?? '', /^[0-9a-f-]{36}$/);
+});
+
+test('a dropped database or Redis connection is logged, not fatal', async () => {
+  const { pool: appPool } = await import('./store.js');
+  const app = createApp(pool, { jwtSecret: 'test-secret-for-connection-errors' });
+  const redis = app.get('redis') as { emit(event: string, error: Error): boolean };
+  const logged: unknown[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args[0]);
+  try {
+    // With no 'error' listener, emit() throws and Node would exit.
+    assert.doesNotThrow(() => appPool.emit('error', new Error('terminating connection')));
+    assert.doesNotThrow(() => redis.emit('error', new Error('ECONNREFUSED')));
+    assert.doesNotThrow(() => redis.emit('error', new Error('ECONNREFUSED')));
+  } finally {
+    console.error = original;
+    await appPool.end();
+  }
+  assert.deepEqual(logged, ['postgres_idle_client_error', 'redis_connection_error'], 'one log line per outage');
 });
 
 test('telemetry without a bearer is refused before its body is validated', async () => {

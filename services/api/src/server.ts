@@ -390,6 +390,21 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const jwtSecret = options.jwtSecret ?? getJwtSecret();
   const app = express();
   const redis = createClient({ url: process.env.REDIS_URL });
+  // The client reconnects by itself, emitting 'error' on every failed
+  // attempt. Without a listener the first one would crash the process; log
+  // and report once per outage, and note when the connection is back.
+  let redisFailing = false;
+  redis.on('error', (error: Error) => {
+    if (redisFailing) return;
+    redisFailing = true;
+    console.error('redis_connection_error', error.message);
+    reportError(error, 'redis');
+  });
+  redis.on('ready', () => {
+    if (!redisFailing) return;
+    redisFailing = false;
+    console.log('redis_connection_recovered');
+  });
   const batchSchema = makeBatchSchema(Number(process.env.MAX_BATCH_SIZE ?? 250));
   const dispatcher = options.dispatcher;
   const retentionDefaults = options.retentionDefaults ?? retentionDefaultsFromEnv();
@@ -998,6 +1013,9 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
         // Tokens are always bound to one host: a token without a host (or for
         // another host) cannot be used to pick an arbitrary host id.
         if (!enrollment.hostId || enrollment.hostId !== hostId) {
+          // Roll back first: an audit row written inside the transaction
+          // would be rolled back with it and the attempt would leave no trace.
+          await client.query('ROLLBACK');
           await audit(client, {
             tenantId: enrollment.tenantId as string,
             action: 'enrollment_host_mismatch',
@@ -1005,7 +1023,6 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
             subjectId: enrollment.id as string,
             details: { hostId }
           });
-          await client.query('ROLLBACK');
           res.status(403).json({ error: 'enrollment_host_mismatch' });
           return;
         }
