@@ -31,6 +31,9 @@ x-api: &api
   environment:
     NODE_ENV: production
     PORT: "8080"
+    # One reverse proxy (Caddy) sits in front of the API, so rate limits key
+    # on each client's own address rather than Caddy's.
+    TRUST_PROXY: "1"
     DATABASE_URL_FILE: /run/secrets/database_url
     REDIS_URL_FILE: /run/secrets/redis_url
     JWT_SECRET_FILE: /run/secrets/jwt_secret

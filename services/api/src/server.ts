@@ -356,8 +356,26 @@ export function historyWindow(q: { from?: string; to?: string; bucket?: number }
   return { from, to, bucketSeconds };
 }
 
+/**
+ * Express "trust proxy" setting from TRUST_PROXY: the number of reverse
+ * proxies in front of the API (1 behind the production Caddy edge). Unset or
+ * 0 trusts none, so a client cannot spoof its address with X-Forwarded-For
+ * when the API is reached directly. Behind a proxy it must be set, or every
+ * client shares the proxy's address and its rate-limit budget.
+ */
+export function trustProxyFromEnv(value: string | undefined): number {
+  if (value === undefined || value.trim() === '') return 0;
+  const hops = Number(value);
+  if (!Number.isInteger(hops) || hops < 0 || hops > 10) {
+    throw new Error(`TRUST_PROXY must be a whole number of proxy hops from 0 to 10, got "${value}"`);
+  }
+  return hops;
+}
+
 export interface CreateAppOptions {
   jwtSecret?: string;
+  /** Reverse proxy hops to trust for the client address; see trustProxyFromEnv. */
+  trustProxy?: number;
   /** Notification dispatcher; kicked after telemetry evaluation. */
   dispatcher?: { kick(): void; readonly enabled: boolean; readonly channels: string[] };
   retentionDefaults?: RetentionDefaults;
@@ -380,6 +398,7 @@ export function createApp(db: Db = defaultPool, options: CreateAppOptions = {}):
   const vapidPublicKey = options.vapidPublicKey ?? process.env.VAPID_PUBLIC_KEY;
 
   app.disable('x-powered-by');
+  app.set('trust proxy', options.trustProxy ?? trustProxyFromEnv(process.env.TRUST_PROXY));
   // Every response carries a request id, also echoed in error logs, so a
   // client report or a proxy log line can be matched to the API's own log.
   app.use((req, res, next) => {

@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { createHash, randomUUID } from 'node:crypto';
-import { createApp } from './server.js';
+import type { AddressInfo } from 'node:net';
+import { createApp, trustProxyFromEnv } from './server.js';
 
 // Integration tests for issue #7 against a real PostgreSQL database.
 // Requires DATABASE_URL to point at an empty test database (servitor_test).
@@ -440,6 +441,35 @@ test('RBAC: analysts cannot enroll or rotate; cross-tenant reads are denied', as
   // Unauthenticated reads are rejected.
   const anon = await req('GET', `/v1/tenants/${tenantId}/hosts`);
   assert.equal(anon.status, 401);
+});
+
+test('TRUST_PROXY accepts a hop count and rejects anything else', () => {
+  assert.equal(trustProxyFromEnv(undefined), 0);
+  assert.equal(trustProxyFromEnv(''), 0);
+  assert.equal(trustProxyFromEnv('1'), 1);
+  for (const bad of ['true', '-1', '1.5', 'loopback', '11']) {
+    assert.throws(() => trustProxyFromEnv(bad), /TRUST_PROXY/);
+  }
+});
+
+test('behind a trusted proxy, login rate limits apply per client address', async () => {
+  const proxied = createApp(pool, { jwtSecret: 'test-secret-for-proxy-limits', trustProxy: 1 });
+  const server = proxied.listen(0);
+  try {
+    const { port } = server.address() as AddressInfo;
+    const login = (client: string) =>
+      fetch(`http://127.0.0.1:${port}/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': client },
+        body: '{}'
+      }).then((r) => r.status);
+    const noisy: number[] = [];
+    for (let attempt = 0; attempt < 52; attempt += 1) noisy.push(await login('203.0.113.7'));
+    assert.ok(noisy.includes(429), 'the noisy client is limited');
+    assert.equal(await login('198.51.100.4'), 400, 'another client behind the same proxy is not');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('registration requests are rate limited', async () => {
