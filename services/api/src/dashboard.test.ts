@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { testDatabaseUrl } from './testkit.js';
 import { randomUUID } from 'node:crypto';
 import { createApp, historyWindow, MAX_HISTORY_POINTS } from './server.js';
 import { hashPassword, signJwt } from './auth.js';
@@ -11,8 +12,7 @@ import { hashPassword, signJwt } from './auth.js';
 // Requires DATABASE_URL to point at an empty test database (servitor_test).
 // The server under test runs on an ephemeral port; Redis is never connected.
 
-const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
+const DATABASE_URL = testDatabaseUrl();
 const JWT_SECRET = 'test-jwt-secret-for-issue-8';
 
 const pool = new pg.Pool({ connectionString: DATABASE_URL, max: 5 });

@@ -102,4 +102,4 @@ Every response carries an `X-Request-Id` header. The API keeps a client's own `X
 - Production backup configuration, and a restore of a *real* backup into an isolated instance, with recovery point (RPO) and recovery time (RTO) objectives agreed and measured.
 - A Prometheus/Alertmanager deployment wired to an on-call destination, with each alert fired once in a test.
 - An approved retention policy, then `RETENTION_ENFORCEMENT_ENABLED=true` and the first verified run.
-- A provider sandbox delivery test (#17) and a published agent release with an installed-host drill (#18).
+- A provider sandbox delivery test (#17) and an installed-host upgrade and rollback drill of the published agent release (#18).

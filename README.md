@@ -21,7 +21,7 @@ These figures are engineering goals, not validated service guarantees. Sensor av
 |---|---|
 | Linux agent | Go prototype sampling CPU and memory from `/proc`, temperature from supported `hwmon` and thermal-zone files, and keeping a bounded offline spool. |
 | Ingestion API | Node.js, TypeScript, and Express endpoints for health/readiness and authenticated telemetry batches. Payloads are validated and batch IDs make retries idempotent. Per-agent enrollment and revocable credentials, user authentication (short-lived JWT + rotating refresh tokens), and tenant RBAC (tenant_admin / analyst / read_only_manager) are implemented; see `docs/issue-7-identity-design.md`. |
-| Persistence | PostgreSQL migration for tenant, host, sample, batch, incident, and audit entities. Telemetry batches and samples are persisted transactionally. |
+| Persistence | PostgreSQL migrations for tenant, host, sample, batch, incident, and audit entities. Telemetry batches and samples are persisted transactionally. |
 | Runtime dependencies | Docker Compose configuration for local PostgreSQL and Redis. Redis is currently used for readiness checks; queue-based alert processing is future work. |
 
 ### Implemented versus planned
@@ -34,7 +34,7 @@ The `<1% CPU`, `<50 MB RAM`, and `<5 second alert` figures must be benchmarked b
 
 ## Quick start (development)
 
-Requirements: Node.js 20+, npm, Go 1.22+, and Docker Compose v2.
+Requirements: Node.js 22.19 or later (CI and the production images use Node 26), npm, Go 1.26 (the agent's `go.mod` allows 1.22 and later), and Docker Compose v2.
 
 1. Start the local PostgreSQL and Redis dependencies from the repository root:
 
@@ -55,23 +55,49 @@ Requirements: Node.js 20+, npm, Go 1.22+, and Docker Compose v2.
 
    The API listens on port 8080. `GET /health` checks process health; `GET /ready` checks PostgreSQL and Redis; `POST /v1/telemetry` accepts authenticated batches.
 
-4. In another terminal, build and run the Linux agent from the repository root. First create a tenant admin and an enrollment token (see `docs/issue-7-identity-design.md` for the endpoints), then enrol the agent once:
+4. Create the first account. On an empty database the first registration becomes the `tenant_admin` of a new tenant; after that, registration is closed and admins add users. Note `tenantId` and `accessToken` from the response:
+
+   ```sh
+   curl -s http://localhost:8080/v1/auth/register -H 'content-type: application/json' \
+     -d '{"email":"admin@example.invalid","password":"choose-a-long-password","tenantName":"Dev"}'
+   ```
+
+5. In a second terminal, pick an id for the host and create a one-time enrollment token for it. The agent must later use the same host id, or enrollment is refused with `enrollment_host_mismatch`:
+
+   ```sh
+   HOST_ID=$(uuidgen | tr 'A-Z' 'a-z')
+   curl -s http://localhost:8080/v1/admin/enrollments -H 'content-type: application/json' \
+     -H "authorization: Bearer <accessToken>" -d "{\"tenantId\":\"<tenantId>\",\"hostId\":\"$HOST_ID\"}"
+   ```
+
+6. In the same terminal (it holds `HOST_ID`), build the Linux agent and enrol it once with the `enrollmentToken` from the response (valid for 15 minutes):
 
    ```sh
    cd agent
    go build -o servitor-agent ./cmd/servitor-agent
-   SERVITOR_ENROLL_TOKEN=<one-time-enrollment-token> ./servitor-agent --api http://localhost:8080 --host-id <host-uuid>
+   SERVITOR_ENROLL_TOKEN=<enrollmentToken> ./servitor-agent --api http://localhost:8080 --host-id "$HOST_ID"
    ```
 
-Secrets are never passed as command-line arguments, because any local user can read them with `ps`. Give the enrollment token in `SERVITOR_ENROLL_TOKEN` or a file named by `--enroll-token-file`. The agent stores the returned per-agent credential in `./data/agent-credential` (0600, in a 0700 directory) and reuses it; it refuses a credential file that other users can read. A development token (`SERVITOR_AGENT_TOKEN` or `--token-file`) remains only as a development fallback, accepted by the API only with `ALLOW_DEV_SHARED_TOKEN=true`. Replace `<host-uuid>` with a UUID. HTTP on localhost is for local development only. Put the API behind TLS before any non-local use.
+7. Start the web dashboard and sign in with the account from step 4:
+
+   ```sh
+   cd services/dashboard
+   npm install
+   npm run dev
+   ```
+
+   Open http://localhost:5173. The dev server proxies `/v1` to the API on port 8080 (details in the [dashboard README](services/dashboard/README.md)).
+
+Secrets are never passed as command-line arguments, because any local user can read them with `ps`. Give the enrollment token in `SERVITOR_ENROLL_TOKEN` or a file named by `--enroll-token-file`. The agent stores the returned per-agent credential in `./data/agent-credential` (0600, in a 0700 directory) and reuses it; it refuses a credential file that other users can read. A development token (`SERVITOR_AGENT_TOKEN` or `--token-file`) remains only as a development fallback, accepted by the API only with `ALLOW_DEV_SHARED_TOKEN=true`. HTTP on localhost is for local development only. Put the API behind TLS before any non-local use.
 
 ## Repository map
 
-- [Servitor product website](services/web/README.md) — static, dependency-free landing page for the product vision and MVP status.
+- [Web dashboard](services/dashboard/README.md): React app for sign-in, the live fleet, host history and incidents, served by the production edge.
+- [Early landing page](services/web/README.md): a static page from the first prototype. It is not deployed and parts of it are out of date.
 - [Product and architecture blueprint](docs/SERVITOR_PRODUCT_ARCHITECTURE_BLUEPRINT.md)
 - [Linux host preparation guide](Servitor_Linux_Host_Guide.md)
 - [Agent entry point](agent/cmd/servitor-agent/main.go) and [Linux collectors](agent/internal/collect/collect_linux.go)
-- [API service](services/api/src/server.ts), [database migration](services/api/src/migrations/001_initial.sql), and [local environment template](services/api/.env.example)
+- [API service](services/api/src/server.ts), [database migrations](services/api/src/migrations), and [local environment template](services/api/.env.example)
 - [Local PostgreSQL and Redis services](deploy/compose.yaml)
 - [PostgreSQL backup, restore, and verification procedure](docs/postgres-backup-restore.md)
 - [Agent benchmark baseline and measurement procedure](docs/agent-benchmark-baseline.md)
@@ -81,17 +107,27 @@ Secrets are never passed as command-line arguments, because any local user can r
 - [Tenant data lifecycle: retention and deletion](docs/data-lifecycle.md)
 - [Production operations: deployment, TLS, monitoring, runbooks](docs/production-operations.md), with the [reference deployment](deploy/production/compose.yaml) and [alert rules](deploy/monitoring/servitor-alerts.yml)
 
-## CI and release evidence
+## Tests and CI
 
-GitHub Actions is configured to run the API typecheck/build and PostgreSQL-backed test suite, Go formatting/vet/tests, and Linux amd64/arm64 builds on pull requests and pushes to `main`. Dependency review, npm audit, Go vulnerability checks, and source secret scanning are included. Local equivalents are the commands in `services/api/package.json` and, from `agent`, `gofmt -w cmd/servitor-agent/*.go internal/collect/*.go`, `go vet ./...`, and `go test ./...`.
+GitHub Actions runs on pull requests and pushes to `main`:
+
+- **API:** typecheck, build, and the PostgreSQL-backed test suite.
+- **Dashboard:** typecheck, tests, production build, and npm audit.
+- **Agent:** gofmt, `go vet`, tests, Linux amd64/arm64 builds, the install/upgrade/rollback drill, and a smoke run of the host evidence script.
+- **Operations:** the PostgreSQL backup and restore drill, the production API and edge image builds with an edge smoke test, Prometheus config and alert-rule tests, and Caddyfile and production compose validation.
+- **Security:** dependency review, npm audit, govulncheck, gitleaks secret scanning, and CodeQL.
+
+To run the API tests locally, create a separate test database; the tests delete every row and refuse to run against a database whose name does not end in `_test`:
+
+```sh
+docker compose -f deploy/compose.yaml exec postgres createdb -U servitor servitor_test
+cd services/api
+DATABASE_URL=postgres://servitor:servitor-local-only@localhost:5432/servitor_test npm test
+```
+
+The dashboard runs `npm test` in `services/dashboard`, and the agent runs `gofmt -l .`, `go vet ./...` and `go test ./...` in `agent`.
 
 Pushing a `v*` tag builds versioned Linux agent packages, checksums, and provenance attestations. The supported-host matrix distinguishes CI build evidence from physical-host validation. No representative hardware benchmark or provider-delivered alert evidence is currently recorded; API integration tests cover telemetry-to-incident processing, intents that stay `pending` while no delivery channel is configured, and email and Web Push delivery against a local SMTP server and stub endpoints.
-
-## Validation status
-
-Issue #7 was built and tested on branch `issue-7-identity-tenancy`: `tsc --noEmit` passes, `npm test` passes (10 tests: auth unit tests plus integration tests against a real PostgreSQL 16 database covering enrollment, replay/expiry/host mismatch, telemetry auth, rotation, revocation, RBAC and cross-tenant denial), `go vet` and `go test ./...` pass, and a live smoke test of the API (register, enrollment, enrolment, telemetry, dev-token rejection, host listing) passed. Go, PostgreSQL and Redis were installed in the verification environment for this; Docker was not used.
-
-Issue #8 was built and tested on branch `issue-8-dashboard` (base: main `c1ed9f81`, PR #11 merged): `tsc --noEmit` passes, `npm test` passes (18 tests: the 10 from issue #7 plus 8 dashboard tests against a real PostgreSQL 16 database covering fleet/health states, policy validation and versioning, evaluation open/dedup/escalate/de-escalate/recover with hysteresis, sustained-duration gating, notification intent dedup, the incident workflow, audit append-only enforcement, CSV export, and SSE auth), `go vet`, `go test ./...` and `go build` pass, and a live smoke test of the API (register, policy create, telemetry 202 with auto-evaluation opening an incident, fleet view, incident acknowledge/resolve) passed.
 
 ## Security boundary
 

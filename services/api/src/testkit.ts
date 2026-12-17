@@ -6,8 +6,24 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { hashPassword, signJwt } from './auth.js';
 
-export const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
+/**
+ * The integration tests TRUNCATE every table. Refuse any database whose name
+ * does not end in _test, so a DATABASE_URL picked up from services/api/.env
+ * (the development database) is never wiped by `npm test`.
+ */
+export function testDatabaseUrl(url = process.env.DATABASE_URL): string {
+  const resolved = url ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
+  const name = decodeURIComponent(new URL(resolved).pathname.replace(/^\//, ''));
+  if (!name.endsWith('_test')) {
+    throw new Error(
+      `Refusing to run the integration tests against database "${name}": they delete every row. ` +
+        'Point DATABASE_URL at a database whose name ends in _test (for example servitor_test).'
+    );
+  }
+  return resolved;
+}
+
+export const DATABASE_URL = testDatabaseUrl();
 export const JWT_SECRET = 'test-jwt-secret-for-delivery-lifecycle';
 
 export const MIGRATIONS = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql', '005_hot_path_indexes.sql'];

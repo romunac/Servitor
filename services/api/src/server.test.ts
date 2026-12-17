@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { testDatabaseUrl } from './testkit.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { createApp, trustProxyFromEnv } from './server.js';
@@ -11,8 +12,7 @@ import { createApp, trustProxyFromEnv } from './server.js';
 // Requires DATABASE_URL to point at an empty test database (servitor_test).
 // The server under test runs on an ephemeral port; Redis is never connected.
 
-const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
+const DATABASE_URL = testDatabaseUrl();
 const JWT_SECRET = 'test-jwt-secret-for-issue-7';
 const AGENT_TOKEN = 'dev-shared-token-for-tests';
 const METRICS_TOKEN = 'metrics-token-for-tests';
@@ -338,6 +338,14 @@ test('metrics count telemetry by result, stored samples, ingest time and host he
   assert.equal(await metricValue('servitor_hosts_by_heartbeat{heartbeat="recent"}'), 1);
   assert.equal(await metricValue('servitor_hosts_by_heartbeat{heartbeat="late"}'), 1);
   assert.equal(await metricValue('servitor_hosts_by_heartbeat{heartbeat="lost"}'), 1);
+});
+
+test('the tests refuse to run against a database not named *_test', () => {
+  assert.throws(() => testDatabaseUrl('postgres://servitor:pw@localhost:5432/servitor'), /Refusing/);
+  assert.equal(
+    testDatabaseUrl('postgres://servitor:pw@localhost:5432/servitor_test'),
+    'postgres://servitor:pw@localhost:5432/servitor_test'
+  );
 });
 
 test('every response carries a request id; a safe client id is echoed, others replaced', async () => {
