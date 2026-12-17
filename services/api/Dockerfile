@@ -2,7 +2,7 @@
 # Build from the repository root:  docker build -f services/api/Dockerfile services/api
 # Node 26 is the Active LTS line (supported to 2029-04-30). Keep the image
 # on an LTS line: non-LTS majors such as 25 reach end of life within months.
-FROM node:26-alpine AS build
+FROM public.ecr.aws/docker/library/node:26-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -10,7 +10,7 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
-FROM node:26-alpine
+FROM public.ecr.aws/docker/library/node:26-alpine
 # Release name shown in Sentry, e.g. servitor-api@<git sha>. Not a secret.
 ARG SENTRY_RELEASE=""
 ENV NODE_ENV=production SENTRY_RELEASE=${SENTRY_RELEASE}

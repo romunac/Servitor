@@ -44,7 +44,7 @@ if [[ -n "${DRILL_PG_ADMIN_URL:-}" ]]; then
   trap cleanup EXIT
   psql -X -q -v ON_ERROR_STOP=1 "$DRILL_PG_ADMIN_URL" -c "CREATE DATABASE $src_db" -c "CREATE DATABASE $dst_db" >/dev/null
 else
-  postgres_image="${POSTGRES_IMAGE:-postgres:16-alpine}"
+  postgres_image="${POSTGRES_IMAGE:-public.ecr.aws/docker/library/postgres:16-alpine}"
   container="servitor-restore-verify-$$"
   cleanup() {
     docker rm -f "$container" >/dev/null 2>&1 || true
