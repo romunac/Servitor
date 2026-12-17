@@ -72,7 +72,7 @@ jobs:
           touch -d "@${SOURCE_DATE_EPOCH}" dist/VERSION dist/servitor-agent
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
             -C dist -cf - VERSION servitor-agent | gzip -n > "dist/${package}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agent-${{ matrix.goarch }}
           path: dist/servitor-agent-*.tar.gz
