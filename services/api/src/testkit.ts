@@ -1,7 +1,5 @@
 // Shared helpers for the delivery and lifecycle integration tests. They run
 // against a real PostgreSQL database (DATABASE_URL, default servitor_test).
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { hashPassword, signJwt } from './auth.js';
@@ -10,13 +8,9 @@ export const DATABASE_URL =
   process.env.DATABASE_URL ?? 'postgres://servitor:servitor-local-only@localhost:5432/servitor_test';
 export const JWT_SECRET = 'test-jwt-secret-for-delivery-lifecycle';
 
-export const MIGRATIONS = ['001_initial.sql', '002_identity.sql', '003_dashboard.sql', '004_delivery_lifecycle.sql', '005_hot_path_indexes.sql'];
-
 export async function applyMigrations(pool: pg.Pool): Promise<void> {
-  for (const name of MIGRATIONS) {
-    const path = fileURLToPath(new URL(`./migrations/${name}`, import.meta.url));
-    await pool.query(await readFile(path, 'utf8'));
-  }
+  const { applyMigrations: applySchema } = await import('./schema.js');
+  await applySchema(pool);
 }
 
 export async function resetDb(pool: pg.Pool): Promise<void> {

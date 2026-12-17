@@ -18,7 +18,9 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-migrations=(001_initial.sql 002_identity.sql 003_dashboard.sql 004_delivery_lifecycle.sql 005_hot_path_indexes.sql)
+# Every NNN_name.sql migration, in order, as the API applies them (src/schema.ts).
+mapfile -t migrations < <(find "$repo_root/services/api/src/migrations" -maxdepth 1 -name '[0-9][0-9][0-9]_*.sql' -printf '%f\n' | sort)
+if [[ ${#migrations[@]} -eq 0 ]]; then echo "no migrations found" >&2; exit 1; fi
 suffix="$(date +%s)_$$"
 src_db="servitor_drill_src_$suffix"
 dst_db="servitor_drill_dst_$suffix"
